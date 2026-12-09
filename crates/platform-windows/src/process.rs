@@ -113,3 +113,16 @@ pub fn preferred_languages() -> Vec<String> {
     // Lista de cadenas separadas por ceros, terminada en doble cero.
     buffer.split(|&c| c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
 }
+
+/// Bytes libres para el usuario en el volumen que contiene `dir`
+/// (`GetDiskFreeSpaceExW`); `None` si la ruta no existe o no es un volumen.
+pub fn free_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut available = 0u64;
+    // SAFETY: cadena UTF-16 terminada en cero que vive durante la llamada; out-param válido.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut available), None, None) }.ok()?;
+    Some(available)
+}

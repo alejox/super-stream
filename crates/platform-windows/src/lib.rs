@@ -8,6 +8,7 @@
 //! cualquier argumento.
 //!
 //! - [`gpu`]: dispositivo Direct3D 11, texturas y conversión BGRA → NV12 en la GPU.
+//! - [`compositor`]: capas con transformación y opacidad sobre el lienzo (HLSL).
 //! - [`display`]: monitores y ventanas que se pueden capturar.
 //! - [`capture`]: captura de pantalla y ventanas con Windows.Graphics.Capture.
 //! - [`encoder`]: codificador H.264 por hardware (Media Foundation).
@@ -25,6 +26,7 @@ pub mod audio;
 pub mod camera;
 pub mod capture;
 pub mod com;
+pub mod compositor;
 pub mod display;
 pub mod encoder;
 pub mod gpu;
