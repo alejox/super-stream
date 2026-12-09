@@ -1,0 +1,251 @@
+{
+  "version": 1,
+  "updated": "2026-12-09",
+  "base": "https://alejox.github.io/super-stream/marketplace/",
+  "packs": [
+    {
+      "id": "gta6-escenas",
+      "name": "Escenas GTA 6 · Vice City",
+      "author": "AlejoxCode",
+      "kind": "scenes",
+      "description": "Seis escenas animadas con la estética de Vice City: intro con cuenta atrás, juego con marco de cámara, hablar, pausa, ya vuelvo y salida. Cada una es una página con parámetros: ?canal=TuCanal, titulo=, sub=, min= para la cuenta atrás.",
+      "preview": "previews/gta6-escenas-intro.jpg",
+      "gallery": [
+        "previews/gta6-escenas-juego.jpg",
+        "previews/gta6-escenas-hablar.jpg",
+        "previews/gta6-escenas-pausa.jpg",
+        "previews/gta6-escenas-vuelvo.jpg",
+        "previews/gta6-escenas-fin.jpg"
+      ],
+      "page": "https://github.com/alejox/gta6-alertas",
+      "download": "https://github.com/alejox/gta6-alertas/raw/main/descargas/Alertas-GTA6-Escenas.zip",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "sources": [
+        {
+          "name": "Intro",
+          "url": "packs/gta6-escenas/?escena=intro"
+        },
+        {
+          "name": "Juego",
+          "url": "packs/gta6-escenas/?escena=juego"
+        },
+        {
+          "name": "Hablar",
+          "url": "packs/gta6-escenas/?escena=hablar"
+        },
+        {
+          "name": "Pausa",
+          "url": "packs/gta6-escenas/?escena=pausa"
+        },
+        {
+          "name": "Ya vuelvo",
+          "url": "packs/gta6-escenas/?escena=vuelvo"
+        },
+        {
+          "name": "Salida",
+          "url": "packs/gta6-escenas/?escena=fin"
+        }
+      ],
+      "works_with": [
+        "superstream",
+        "obs",
+        "streamlabs-desktop"
+      ],
+      "tags": [
+        "escenas",
+        "gta",
+        "vice city",
+        "animado"
+      ]
+    },
+    {
+      "id": "minimal",
+      "name": "Pack Minimal · Vice City",
+      "author": "AlejoxCode",
+      "kind": "scenes",
+      "description": "Los mismos colores en versión minimalista: seis escenas con franja inferior para el chat horizontal, chat propio y avisos de alerta discretos. Parámetros: ?canal=TuCanal. Cada pieza se puede usar por separado con ?pieza=.",
+      "preview": "previews/minimal-portada.jpg",
+      "gallery": [
+        "previews/minimal-intro.jpg",
+        "previews/minimal-streaming.jpg",
+        "previews/minimal-hablar.jpg",
+        "previews/minimal-pausa.jpg",
+        "previews/minimal-vuelvo.jpg",
+        "previews/minimal-fin.jpg"
+      ],
+      "page": "https://github.com/alejox/gta6-alertas",
+      "download": "https://github.com/alejox/gta6-alertas/raw/main/descargas/Pack-Minimal-ViceCity.zip",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "sources": [
+        {
+          "name": "Intro",
+          "url": "packs/minimal/?escena=intro"
+        },
+        {
+          "name": "Streaming",
+          "url": "packs/minimal/?escena=streaming"
+        },
+        {
+          "name": "Hablar",
+          "url": "packs/minimal/?escena=hablar"
+        },
+        {
+          "name": "Pausa",
+          "url": "packs/minimal/?escena=pausa"
+        },
+        {
+          "name": "Ya vuelvo",
+          "url": "packs/minimal/?escena=vuelvo"
+        },
+        {
+          "name": "Salida",
+          "url": "packs/minimal/?escena=fin"
+        }
+      ],
+      "works_with": [
+        "superstream",
+        "obs",
+        "streamlabs-desktop",
+        "streamelements"
+      ],
+      "tags": [
+        "escenas",
+        "minimal",
+        "chat horizontal"
+      ]
+    },
+    {
+      "id": "minimal-vertical",
+      "name": "Pack Minimal Vertical",
+      "author": "AlejoxCode",
+      "kind": "scenes",
+      "description": "Intro, Hablar, Pausa y Salida del Pack Minimal en 1080×1920 para TikTok, Shorts, Reels o Kick vertical, con chat horizontal abajo y todo dentro de la zona segura. Se instala con el JWT de StreamElements; cada pieza se mueve por separado.",
+      "preview": "previews/minimal-vertical-intro.jpg",
+      "gallery": [
+        "previews/minimal-vertical-hablar.jpg",
+        "previews/minimal-vertical-pausa.jpg",
+        "previews/minimal-vertical-fin.jpg"
+      ],
+      "page": "https://github.com/alejox/gta6-alertas",
+      "download": "https://github.com/alejox/gta6-alertas/raw/main/descargas/Pack-Minimal-Vertical.zip",
+      "width": 1080,
+      "height": 1920,
+      "fps": 30,
+      "sources": [],
+      "works_with": [
+        "streamelements"
+      ],
+      "tags": [
+        "escenas",
+        "vertical",
+        "tiktok",
+        "shorts"
+      ]
+    },
+    {
+      "id": "alertas-minimal",
+      "name": "Alertas Minimal · Vice City",
+      "author": "AlejoxCode",
+      "kind": "alerts",
+      "description": "Nueve alertas minimalistas en dos niveles: discretas para seguidores y destacadas, con el sticker del evento, para subs, regalos, donaciones, raids, hosts, bits y KICKs. Se instalan con el JWT de StreamElements; el zip trae una página para verlas antes.",
+      "preview": "previews/alertas-minimal.jpg",
+      "gallery": [],
+      "page": "https://github.com/alejox/gta6-alertas",
+      "download": "https://github.com/alejox/gta6-alertas/raw/main/descargas/Alertas-Minimal-ViceCity.zip",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "sources": [],
+      "works_with": [
+        "streamelements"
+      ],
+      "tags": [
+        "alertas",
+        "minimal"
+      ]
+    },
+    {
+      "id": "alertas-gta6",
+      "name": "Alertas GTA 6 · Vice City",
+      "author": "AlejoxCode",
+      "kind": "alerts",
+      "description": "Nueve alertas animadas grandes con stickers y sonidos (seguidor, sub, resub, regalos, donación, raid, KICKs, bits y host) para StreamElements y Streamlabs. Funcionan con Kick, Twitch y YouTube.",
+      "preview": "previews/alertas-gta6.jpg",
+      "gallery": [],
+      "page": "https://github.com/alejox/gta6-alertas",
+      "download": "https://github.com/alejox/gta6-alertas/raw/main/descargas/Alertas-GTA6-ViceCity.zip",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "sources": [],
+      "works_with": [
+        "streamelements",
+        "streamlabs"
+      ],
+      "tags": [
+        "alertas",
+        "gta",
+        "stickers",
+        "sonido"
+      ]
+    },
+    {
+      "id": "alertas-gta6-video",
+      "name": "Alertas GTA 6 · versión vídeo",
+      "author": "AlejoxCode",
+      "kind": "alerts",
+      "description": "Las nueve alertas en WebM (VP9) con canal alfa y su sonido: 1920×1080, 60 fps, unos 7 s cada una. Como fuente multimedia en OBS o como vídeo de alerta en StreamElements o Streamlabs. En Super Stream WebKit no reproduce VP9 con alfa: conviértelas a HEVC con alfa (.mov).",
+      "preview": "previews/alertas-gta6.jpg",
+      "gallery": [],
+      "page": "https://github.com/alejox/gta6-alertas",
+      "download": "https://github.com/alejox/gta6-alertas/raw/main/descargas/Alertas-GTA6-Video.zip",
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "sources": [],
+      "works_with": [
+        "obs",
+        "streamelements",
+        "streamlabs"
+      ],
+      "tags": [
+        "alertas",
+        "vídeo",
+        "webm"
+      ]
+    },
+    {
+      "id": "pack-gta6-streamlabs",
+      "name": "Pack completo GTA 6 (Streamlabs)",
+      "author": "AlejoxCode",
+      "kind": "pack",
+      "description": "Todo en un zip: las nueve alertas, las seis escenas y la transición con sonido. Instalación en un clic con el JWT de StreamElements: crea el overlay de alertas y uno por escena, con su URL lista para pegar como fuente de navegador.",
+      "preview": "previews/pack-gta6.jpg",
+      "gallery": [
+        "previews/gta6-escenas-intro.jpg",
+        "previews/gta6-escenas-juego.jpg"
+      ],
+      "page": "https://github.com/alejox/gta6-alertas",
+      "download": "https://github.com/alejox/gta6-alertas/raw/main/descargas/Pack-GTA6-ViceCity-Streamlabs.zip",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "sources": [],
+      "works_with": [
+        "streamelements",
+        "streamlabs-desktop",
+        "obs"
+      ],
+      "tags": [
+        "pack",
+        "alertas",
+        "escenas",
+        "transición"
+      ]
+    }
+  ]
+}

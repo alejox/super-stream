@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="es" data-title-en="Overlay marketplace — Super Stream">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Marketplace de overlays — Super Stream</title>
+  <meta name="description" content="Escenas, alertas y packs para tu directo. Se añaden en un clic desde Super Stream o como fuente de navegador en OBS y Streamlabs.">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#070b14">
+  <meta property="og:title" content="Marketplace de overlays — Super Stream">
+  <meta property="og:description" content="Escenas, alertas y packs para tu directo. Un clic en Super Stream, una URL en OBS.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://alejox.github.io/super-stream/marketplace/">
+  <meta property="og:image" content="https://alejox.github.io/super-stream/marketplace/previews/gta6-escenas-intro.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="canonical" href="https://alejox.github.io/super-stream/marketplace/">
+  <link rel="icon" href="../img/favicon.png">
+  <link rel="preload" href="../fonts/Syne-Variable.woff2" as="font" type="font/woff2" crossorigin fetchpriority="high">
+  <link rel="preload" href="../fonts/SpaceGrotesk-Variable.woff2" as="font" type="font/woff2" crossorigin fetchpriority="high">
+  <link rel="stylesheet" href="../styles.css">
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let lang = null;
+      try { lang = localStorage.getItem("lang"); } catch {}
+      lang ??= /^es\b/i.test(navigator.language) ? "es" : "en";
+      root.classList.add("js");
+      root.dataset.lang = lang;
+      if (lang === "en") {
+        root.lang = "en";
+        root.classList.add("i18n-pending");
+        setTimeout(() => root.classList.remove("i18n-pending"), 2500);
+      }
+    })();
+  </script>
+  <script src="../main.js" defer></script>
+  <script src="marketplace.js" defer></script>
+</head>
+<body class="market-page">
+  <a class="skip" href="#packs" data-i18n="skip">Saltar al contenido</a>
+
+  <header class="top scrolled" data-top>
+    <div class="top-in">
+      <a class="brand" href="../" aria-label="Super Stream">
+        <img src="../img/icon.png" width="34" height="34" alt="">
+        <span>Super<em>Stream</em></span>
+      </a>
+      <nav class="top-nav" aria-label="Secciones" data-i18n-label="navLabel">
+        <a href="../#features" data-i18n="navFeatures">Funciones</a>
+        <a href="../#canvases" data-i18n="navCanvases">Lienzos</a>
+        <a href="./" aria-current="page" data-i18n="navMarket">Marketplace</a>
+        <a href="../#origin" data-i18n="navOrigin">Origen</a>
+        <a href="https://github.com/alejox/super-stream">GitHub</a>
+      </nav>
+      <div class="top-actions">
+        <div class="lang-switch" role="group" aria-label="Idioma" data-i18n-label="language">
+          <button type="button" data-lang="es" aria-pressed="true">ES</button>
+          <button type="button" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+        <a class="top-download" data-download href="https://github.com/alejox/super-stream/releases/latest" data-i18n="downloadShort">Descargar</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="market-hero">
+      <div class="market-hero-in">
+        <p class="kicker" data-i18n="mkKicker">Marketplace</p>
+        <h1 data-i18n="mkTitle">Overlays listos para tu directo.</h1>
+        <p class="section-lead" data-i18n="mkLead">Escenas, alertas y packs completos. En Super Stream se añaden en un clic desde el menú <strong>+</strong> de Fuentes; en OBS o Streamlabs Desktop, pega la URL como fuente de navegador. El mismo catálogo para todos.</p>
+        <div class="market-how" data-reveal-children>
+          <div class="how">
+            <span class="how-n">1</span>
+            <p><strong data-i18n="how1t">Elige un pack.</strong> <span data-i18n="how1">Cada escena es una página con sus parámetros: tu canal, un título, los minutos de la cuenta atrás.</span></p>
+          </div>
+          <div class="how">
+            <span class="how-n">2</span>
+            <p><strong data-i18n="how2t">En Super Stream, un clic.</strong> <span data-i18n="how2">Fuentes → + → Marketplace de overlays. O copia la URL y añádela como fuente de navegador en OBS.</span></p>
+          </div>
+          <div class="how">
+            <span class="how-n">3</span>
+            <p><strong data-i18n="how3t">Ajusta y emite.</strong> <span data-i18n="how3">Cambia el ?canal= por el tuyo. Los packs de alertas se instalan desde su zip en StreamElements o Streamlabs.</span></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="market" id="packs" aria-labelledby="packs-title">
+      <div class="market-bar">
+        <h2 id="packs-title" class="market-title"><span data-i18n="packsTitle">Packs</span> <span class="market-count" data-count aria-live="polite"></span></h2>
+        <div class="filters" role="group" aria-label="Filtrar por tipo" data-filters data-i18n-label="filterLabel">
+          <button type="button" class="on" data-kind="" data-i18n="kindAll">Todo</button>
+        </div>
+      </div>
+      <p class="market-state" data-state data-i18n="loading">Cargando el catálogo…</p>
+      <ul class="packs" data-packs></ul>
+    </section>
+
+    <section class="market-note" data-reveal>
+      <div class="origin-card">
+        <p class="kicker" data-i18n="noteKicker">Compatibilidad</p>
+        <h2 data-i18n="noteTitle">Un pack, todos los programas.</h2>
+        <p data-i18n="noteLead">El catálogo es un JSON público y cada pack es una página web: funciona en cualquier programa con fuente de navegador. En Super Stream el audio de una fuente de navegador no sale al directo, y WebKit no reproduce WebM VP9 con transparencia: para vídeo con alfa, HEVC en .mov. El resto va tal cual.</p>
+        <p class="origin-links">
+          <a href="https://github.com/alejox/super-stream/blob/main/docs/MARKETPLACE.md" data-i18n="noteFormat">Formato del catálogo</a>
+          <a href="catalog.json">catalog.json</a>
+          <a href="https://github.com/alejox/gta6-alertas" data-i18n="notePublish">Publicar un pack</a>
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <div class="foot-brand">
+      <img src="../img/icon.png" width="40" height="40" alt="">
+      <div>
+        <p class="foot-name">Super Stream</p>
+        <p class="foot-by"><span data-i18n="projectBy">un proyecto de</span> <a href="https://github.com/alejox">alejox</a></p>
+      </div>
+    </div>
+    <nav class="foot-col" aria-labelledby="foot-app">
+      <p class="foot-title" id="foot-app">Super Stream</p>
+      <ul>
+        <li><a data-download href="https://github.com/alejox/super-stream/releases/latest" data-i18n="downloadShort">Descargar</a></li>
+        <li><a href="./" data-i18n="navMarket">Marketplace</a></li>
+        <li><a href="https://github.com/alejox/super-stream" data-i18n="sourceCode">Código fuente</a></li>
+        <li><a href="https://github.com/alejox/super-stream/blob/main/docs/GUIDE.md" data-i18n="guide">Guía</a></li>
+      </ul>
+    </nav>
+    <nav class="foot-col" aria-labelledby="foot-packs">
+      <p class="foot-title" id="foot-packs" data-i18n="footPacks">Packs</p>
+      <ul>
+        <li><a href="https://github.com/alejox/gta6-alertas">alejox/gta6-alertas</a></li>
+        <li><a href="https://github.com/alejox/super-stream/blob/main/docs/MARKETPLACE.md" data-i18n="noteFormat">Formato del catálogo</a></li>
+      </ul>
+    </nav>
+    <p class="foot-legal"><span data-i18n="basedOn">Basada en Midulive de midudev</span> · <span data-i18n="license">Software libre bajo la GPL-3.0.</span></p>
+  </footer>
+</body>
+</html>
