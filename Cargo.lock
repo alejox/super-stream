@@ -6806,6 +6806,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "superstream-platform-windows"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "svg_fmt"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
