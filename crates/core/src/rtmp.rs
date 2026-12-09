@@ -310,6 +310,9 @@ fn continuation_header(out: &mut Vec<u8>, csid: u8, timestamp: u32) {
 /// Serializa un mensaje RTMP en chunks (siempre cabecera tipo 0). El cliente
 /// envía con `Outgoing`, que produce los mismos bytes sin copiar el payload.
 #[cfg(any(test, feature = "test-support"))]
+pub mod test_server;
+
+#[cfg(any(test, feature = "test-support"))]
 pub fn write_chunks(
     out: &mut Vec<u8>,
     csid: u8,

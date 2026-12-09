@@ -68,6 +68,16 @@ fn main() {
         return;
     }
     // El idioma del sistema lo da AppKit; el núcleo compartido no sabe de macOS.
+    superstream_core::threads::install(|priority| {
+        use platform::process::ThreadQos;
+        use superstream_core::threads::Priority;
+        platform::process::set_thread_qos(match priority {
+            Priority::Realtime => ThreadQos::UserInteractive,
+            Priority::High => ThreadQos::UserInitiated,
+            Priority::Normal | Priority::Low => ThreadQos::Utility,
+        });
+        true
+    });
     objc2::rc::autoreleasepool(|_| {
         let languages = objc2_foundation::NSLocale::preferredLanguages();
         superstream_core::i18n::set_system_languages(languages.iter().map(|l| l.to_string()));

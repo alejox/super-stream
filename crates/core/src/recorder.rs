@@ -1,8 +1,8 @@
 //! Grabación local en MP4 nativo, con codificador dedicado de alta calidad
 //! o reutilizando el flujo codificado del directo.
 
-use super::flv::{AAC_LC_48K_STEREO_ASC, MediaPacket, PacketKind, StreamInfo};
-use super::output::{Headers, OutputWorkers};
+use crate::flv::{AAC_LC_48K_STEREO_ASC, MediaPacket, PacketKind, StreamInfo};
+use crate::output::{Headers, OutputWorkers};
 use crate::i18n::tr;
 use anyhow::{Context, Result};
 use crossbeam_channel::{Sender, bounded};
@@ -51,7 +51,7 @@ impl Recorder {
         dir: &str,
         info: StreamInfo,
         headers: Headers,
-        request_keyframe: super::video_encoder::KeyframeRequester,
+        request_keyframe: crate::output::KeyframeRequester,
         workers: &OutputWorkers,
     ) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
@@ -97,7 +97,7 @@ impl Recorder {
                             };
                             if ask {
                                 // Con el codificador del directo, uno forzado lo pagarían los espectadores.
-                                request_keyframe(Some(0), super::video_encoder::KeyframeNeed::Recovery);
+                                request_keyframe(Some(0), crate::output::KeyframeNeed::Recovery);
                             }
                         }
                         if now >= next_space_check {
@@ -179,8 +179,7 @@ const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn check_free_space(dir: &Path) -> std::io::Result<()> {
-    let Ok(stats) = rustix::fs::statvfs(dir) else { return Ok(()) };
-    let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+    let Some(free) = crate::disk::free_space(dir) else { return Ok(()) };
     if free < MIN_FREE_BYTES {
         let gb = free as f64 / 1e9;
         return Err(std::io::Error::other(trf!(
@@ -906,10 +905,39 @@ fn sample_to_chunk(b: &mut Boxes<'_>, switches: &[u32]) {
     });
 }
 
+#[cfg(any(test, feature = "test-support"))]
+/// Entradas de `stsd` y de `stsc` de la pista de vídeo (la primera `stsd`).
+pub fn video_descriptions(bytes: &[u8]) -> (u32, Vec<[u32; 3]>) {
+    let at = |tag: &[u8]| bytes.windows(4).position(|w| w == tag).unwrap();
+    let u32_at = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+    let stsd = at(b"stsd");
+    let stsc = at(b"stsc");
+    let entries = (0..u32_at(stsc + 8) as usize).map(|k| {
+        let e = stsc + 12 + k * 12;
+        [u32_at(e), u32_at(e + 4), u32_at(e + 8)]
+    });
+    (u32_at(stsd + 8), entries.collect())
+}
+
+/// Para tests de los motores: graba `packets` en un MP4 en memoria y devuelve
+/// las descripciones de vídeo, las entradas `stsc` y los bytes del archivo.
+#[cfg(any(test, feature = "test-support"))]
+pub fn mp4_in_memory(packets: &[MediaPacket], info: &StreamInfo) -> std::io::Result<(u32, Vec<[u32; 3]>, Vec<u8>)> {
+    let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), info)?;
+    let mut rebase = Rebase::default();
+    for pkt in packets {
+        rebase.feed(pkt, &mut mp4)?;
+    }
+    mp4.finish()?;
+    let bytes = mp4.w.into_inner();
+    let (descriptions, stsc) = video_descriptions(&bytes);
+    Ok((descriptions, stsc, bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::flv;
+    use crate::flv;
 
     #[test]
     fn video_timing_preserves_short_and_long_gaps() {
@@ -1078,19 +1106,6 @@ mod tests {
         assert_eq!(boxes[6].1 + boxes[6].2, bytes.len() as u64);
     }
 
-    /// Entradas de `stsd` y de `stsc` de la pista de vídeo (la primera `stsd`).
-    fn video_descriptions(bytes: &[u8]) -> (u32, Vec<[u32; 3]>) {
-        let at = |tag: &[u8]| bytes.windows(4).position(|w| w == tag).unwrap();
-        let u32_at = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
-        let stsd = at(b"stsd");
-        let stsc = at(b"stsc");
-        let entries = (0..u32_at(stsc + 8) as usize).map(|k| {
-            let e = stsc + 12 + k * 12;
-            [u32_at(e), u32_at(e + 4), u32_at(e + 8)]
-        });
-        (u32_at(stsd + 8), entries.collect())
-    }
-
     #[test]
     fn a_new_codec_configuration_mid_recording_gets_its_own_description() {
         let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 1000, audio_kbps: 128, hevc: false };
@@ -1111,48 +1126,6 @@ mod tests {
         assert_eq!(descriptions, 2);
         assert_eq!(stsc, [[1, 1, 1], [61, 1, 2]], "desde la muestra 61, la segunda descripción");
         assert!(bytes.windows(a.len()).any(|w| w == a) && bytes.windows(b.len()).any(|w| w == b));
-    }
-
-    /// Con VideoToolbox de verdad: dos sesiones con perfiles distintos (otro
-    /// SPS) en el mismo MP4. `SUPERSTREAM_MP4_OUT` guarda el archivo para
-    /// decodificarlo (p. ej. `ffmpeg -v error -i ARCHIVO -f null -`).
-    #[test]
-    #[ignore = "VideoToolbox; deja el MP4 en SUPERSTREAM_MP4_OUT"]
-    fn codec_change_mid_recording_with_real_encoders() {
-        use crate::config::{EncoderKind, H264Profile, RateControl};
-        use crate::engine::sys::{BufferPool, ColorMatrix};
-        use crate::engine::video_encoder::{VideoEncoder, VideoEncoderConfig};
-        use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        let pool = BufferPool::new(320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, ColorMatrix::Bt709).unwrap();
-        let frame = pool.next().unwrap();
-        let mut packets = Vec::new();
-        for (profile, from) in [(H264Profile::Main, 0u64), (H264Profile::High, 30)] {
-            let cfg = VideoEncoderConfig {
-                width: 320, height: 180, fps: 30, bitrate_kbps: 800, keyframe_sec: 1,
-                kind: EncoderKind::H264Hardware, profile, rate_control: RateControl::Abr, real_time: true, quality: None,
-            };
-            let (tx, rx) = std::sync::mpsc::channel();
-            let encoder = VideoEncoder::new(&cfg, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
-            for i in from..from + 30 {
-                assert!(encoder.encode(&frame, i * 33, 33));
-            }
-            drop(encoder);
-            packets.extend(rx);
-        }
-        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 800, audio_kbps: 128, hevc: false };
-        let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
-        let mut rebase = Rebase::default();
-        for pkt in &packets {
-            rebase.feed(pkt, &mut mp4).unwrap();
-        }
-        mp4.finish().unwrap();
-        let bytes = mp4.w.into_inner();
-        let (descriptions, stsc) = video_descriptions(&bytes);
-        assert_eq!(descriptions, 2, "Main y High tienen SPS distintos");
-        assert_eq!(stsc.len(), 2);
-        if let Some(path) = std::env::var_os("SUPERSTREAM_MP4_OUT") {
-            std::fs::write(path, &bytes).unwrap();
-        }
     }
 
     #[test]

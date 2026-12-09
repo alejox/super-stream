@@ -1,4 +1,4 @@
-pub use superstream_core::{flv, rtmp};
+pub use superstream_core::{flv, output, recorder, rtmp};
 
 pub mod audio;
 pub mod browser;
@@ -9,8 +9,6 @@ pub mod devices;
 pub mod enhanced;
 pub mod gpu;
 pub mod media;
-pub mod output;
-pub mod recorder;
 pub mod segment;
 pub mod sys;
 pub mod video_encoder;

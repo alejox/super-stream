@@ -3,10 +3,9 @@
 //! Cada destino tiene su hilo y su cola acotada; un destino lento o caído
 //! descarta frames por su cuenta sin afectar al resto.
 
-use super::flv::{self, MediaPacket, PacketKind};
-use super::rtmp::RtmpClient;
-use super::video_encoder::{KeyframeNeed, KeyframeRequester};
 use crate::config::Destination;
+use crate::flv::{self, MediaPacket, PacketKind};
+use crate::rtmp::RtmpClient;
 use crate::i18n::tr;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, unbounded};
 use parking_lot::Mutex;
@@ -15,9 +14,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-pub(super) const QUEUE_CAPACITY: usize = 320;
+pub const QUEUE_CAPACITY: usize = 320;
 /// Paquetes de audio que pueden esperar además del vídeo (unos 85 s).
 const AUDIO_BACKLOG_MAX: usize = 4096;
+
+/// Por qué hace falta un keyframe. Lo pide un destino; lo atiende el codificador.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyframeNeed {
+    /// Un destino o una grabación empieza (o se resincroniza): en el siguiente frame.
+    Now,
+    /// Un destino descartó frames por congestión. Basta el siguiente GOP: un
+    /// keyframe forzado lo pagarían en calidad todos los destinos del codificador.
+    Recovery,
+}
+
+/// Pide un keyframe a una pista (`None`: a todas).
+pub type KeyframeRequester = Arc<dyn Fn(Option<u8>, KeyframeNeed) + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DestState {
@@ -74,7 +86,7 @@ impl Delivery {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct QueueSample {
+pub struct QueueSample {
     pub id: u64,
     pub fill: f32,
     pub overflows: u64,
@@ -266,7 +278,7 @@ impl Broadcaster {
             .name(name)
             .spawn(move || {
                 // El envío en directo no debe quedarse detrás de trabajo de fondo.
-                platform::process::set_thread_qos(platform::process::ThreadQos::UserInitiated);
+                crate::threads::set_current(crate::threads::Priority::High);
                 worker.run()
             });
         match spawned {
@@ -298,7 +310,7 @@ impl Broadcaster {
 
     /// Cada destino con lo llena que está su cola (0 = vacía, 1 = llena): si
     /// crece, la red no da abasto con el bitrate actual.
-    pub(super) fn queue_samples(&self) -> Vec<QueueSample> {
+    pub fn queue_samples(&self) -> Vec<QueueSample> {
         self.outputs.iter().filter_map(|out| {
             let delivery = out.status.delivery.lock();
             (delivery.state == DestState::Live).then(|| QueueSample {
@@ -312,7 +324,7 @@ impl Broadcaster {
 
     /// La pista llegó después de que venciese la espera del intercalador.
     /// Sus deltas dependen de un frame que ya no tiene el receptor.
-    pub(super) fn late_video(&self, track: u8) {
+    pub fn late_video(&self, track: u8) {
         for out in &self.outputs {
             let mut delivery = out.status.delivery.lock();
             if delivery.state == DestState::Live {
@@ -414,7 +426,7 @@ impl Broadcaster {
         }
     }
 
-    pub(super) fn resync(&self, cutoff_ms: u32) -> bool {
+    pub fn resync(&self, cutoff_ms: u32) -> bool {
         let headers = self.headers.lock();
         let mut requested = false;
         for out in &self.outputs {
@@ -739,7 +751,7 @@ mod tests {
 
     #[test]
     fn stop_drains_accepted_frames_on_a_healthy_destination() {
-        let (port, received) = crate::engine::core::fake_server();
+        let (port, received) = crate::rtmp::test_server::fake_server();
         let mut dest = Destination::new(Platform::Custom);
         dest.server = format!("rtmp://127.0.0.1:{port}/live");
         dest.key = "local".into();
@@ -756,7 +768,7 @@ mod tests {
         );
         live.recv_timeout(timeout).unwrap();
         for frame in 0..32 {
-            broadcaster.push(&crate::engine::flv::video_frame(&[1], frame == 0, frame * 17, 0, false));
+            broadcaster.push(&crate::flv::video_frame(&[1], frame == 0, frame * 17, 0, false));
         }
         broadcaster.stop();
         release.send(()).unwrap();
@@ -771,7 +783,7 @@ mod tests {
         for (platform, rate, asc, frame) in
             [(Platform::Custom, 48_000., [0x11, 0x90], 48), (Platform::Instagram, 44_100., [0x12, 0x10], 44)]
         {
-            let (port, received) = crate::engine::core::fake_server();
+            let (port, received) = crate::rtmp::test_server::fake_server();
             let mut dest = Destination::new(platform);
             dest.server = format!("rtmp://127.0.0.1:{port}/live");
             dest.key = "local".into();
@@ -830,7 +842,7 @@ mod tests {
 
     #[test]
     fn media_timestamps_keep_their_distance_across_losses_and_reconnects() {
-        use crate::engine::flv::{audio_frame, video_frame};
+        use crate::flv::{audio_frame, video_frame};
         for base in [1970u32, 180_000, u32::MAX - 30] {
             let mut clock = PublicationClock::new();
             assert!(!clock.prepare(&mut audio_frame(&[], base - 100)));
@@ -864,7 +876,7 @@ mod tests {
 
     #[test]
     fn resync_replaces_a_full_queue_and_preserves_the_running_clock() {
-        use crate::engine::flv::{audio_frame, video_frame};
+        use crate::flv::{audio_frame, video_frame};
         let (broadcaster, status, rx) = output_with_one_slot();
         status.set(DestState::Live);
         let mut clock = PublicationClock::new();
@@ -942,7 +954,7 @@ mod tests {
 
     #[test]
     fn a_stall_drops_video_but_never_audio() {
-        use crate::engine::flv::{audio_frame, video_frame};
+        use crate::flv::{audio_frame, video_frame};
         let (mut broadcaster, status, _) = output_with_one_slot();
         let (tx, rx) = unbounded();
         broadcaster.outputs[0] = Output { tx, rx: rx.clone(), status: status.clone(), stop: Arc::new(AtomicBool::new(false)), capacity: 64, audio_track: 0 };

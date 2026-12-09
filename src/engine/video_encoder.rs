@@ -34,18 +34,7 @@ pub struct VideoEncoderConfig {
 
 pub type PacketSink = Box<dyn Fn(MediaPacket) + Send + Sync>;
 
-/// Para qué hace falta un keyframe.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyframeNeed {
-    /// Un destino o una grabación empieza (o se resincroniza): en el siguiente frame.
-    Now,
-    /// Un destino descartó frames por congestión. Basta el siguiente GOP: un
-    /// keyframe forzado lo pagarían en calidad todos los destinos del codificador.
-    Recovery,
-}
-
-/// Pide un keyframe en la pista indicada (`None`: todas).
-pub type KeyframeRequester = Arc<dyn Fn(Option<u8>, KeyframeNeed) + Send + Sync>;
+pub use superstream_core::output::{KeyframeNeed, KeyframeRequester};
 
 /// Momento del lienzo de un frame. Los GOP se cuentan en ticks del lienzo,
 /// así todas las calidades de un lienzo ponen el keyframe en el mismo frame
@@ -800,4 +789,40 @@ fn keyframes_align_across_tracks_and_recovery_waits_for_the_next_gop() {
         if long.keyframe_at(FrameTick { index, fps: 30, align: 1 }) { keys.push(index); }
     }
     assert_eq!(keys, [0, 90, 300]);
+}
+
+/// Con VideoToolbox de verdad: dos sesiones con perfiles distintos (otro
+/// SPS) en el mismo MP4. `SUPERSTREAM_MP4_OUT` guarda el archivo para
+/// decodificarlo (p. ej. `ffmpeg -v error -i ARCHIVO -f null -`).
+#[cfg(test)]
+#[test]
+#[ignore = "VideoToolbox; deja el MP4 en SUPERSTREAM_MP4_OUT"]
+fn codec_change_mid_recording_with_real_encoders() {
+    use crate::config::{EncoderKind, H264Profile, RateControl};
+    use super::sys::{BufferPool, ColorMatrix};
+    use crate::engine::flv::StreamInfo;
+    use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    let pool = BufferPool::new(320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, ColorMatrix::Bt709).unwrap();
+    let frame = pool.next().unwrap();
+    let mut packets = Vec::new();
+    for (profile, from) in [(H264Profile::Main, 0u64), (H264Profile::High, 30)] {
+        let cfg = VideoEncoderConfig {
+            width: 320, height: 180, fps: 30, bitrate_kbps: 800, keyframe_sec: 1,
+            kind: EncoderKind::H264Hardware, profile, rate_control: RateControl::Abr, real_time: true, quality: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let encoder = VideoEncoder::new(&cfg, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
+        for i in from..from + 30 {
+            assert!(encoder.encode(&frame, i * 33, 33));
+        }
+        drop(encoder);
+        packets.extend(rx);
+    }
+    let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 800, audio_kbps: 128, hevc: false };
+    let (descriptions, stsc, bytes) = superstream_core::recorder::mp4_in_memory(&packets, &info).unwrap();
+    assert_eq!(descriptions, 2, "Main y High tienen SPS distintos");
+    assert_eq!(stsc.len(), 2);
+    if let Some(path) = std::env::var_os("SUPERSTREAM_MP4_OUT") {
+        std::fs::write(path, &bytes).unwrap();
+    }
 }
