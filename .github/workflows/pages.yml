@@ -1,7 +1,10 @@
 name: Pages
 
-# Publica la carpeta web/ en GitHub Pages cada vez que cambia en main.
-# En Settings → Pages el origen debe ser «GitHub Actions».
+# Publica la carpeta web/ en GitHub Pages cada vez que cambia en main: la copia
+# a la rama `gh-pages`, que es la que sirve Pages. En Settings → Pages el origen
+# debe ser «Deploy from a branch» → `gh-pages` → `/ (root)`. (El despliegue con
+# el token de Actions sobre la API de Pages fallaba con «Resource not accessible
+# by integration», así que se publica por rama, que sólo necesita `contents`.)
 on:
   push:
     branches: [main]
@@ -9,9 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
-  pages: write
-  id-token: write
+  contents: write
 
 concurrency:
   group: pages
@@ -20,16 +21,12 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/configure-pages@v5
+      - uses: peaceiris/actions-gh-pages@v4
         with:
-          enablement: true
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: web
-      - id: deployment
-        uses: actions/deploy-pages@v4
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./web
+          publish_branch: gh-pages
+          force_orphan: true
+          commit_message: "web: ${{ github.event.head_commit.message || 'manual deploy' }}"
