@@ -21,10 +21,18 @@ APP=dist/SuperStream.app
 ZIP="dist/SuperStream-$VERSION-macos-arm64.zip"
 NOTES=dist/release-notes.md
 
-# Sin Client ID de Twitch la app publicada no podría iniciar sesión en Twitch.
+# Sin Client ID de Twitch la app publicada no puede iniciar sesión en Twitch
+# con un clic (las claves de emisión pegadas a mano siguen funcionando). En
+# local se exige; en GitHub Actions se avisa y queda dicho en las notas.
+NO_TWITCH_LOGIN=0
 if [ -z "${SUPERSTREAM_TWITCH_CLIENT_ID:-}" ] && ! grep -Eq '^SUPERSTREAM_TWITCH_CLIENT_ID=.+' .env.local 2>/dev/null; then
-	echo "Error: falta SUPERSTREAM_TWITCH_CLIENT_ID (en el entorno o en .env.local)" >&2
-	exit 1
+	if [ -n "${GITHUB_ACTIONS:-}" ]; then
+		echo "Aviso: sin SUPERSTREAM_TWITCH_CLIENT_ID (secreto del repositorio): esta build no inicia sesión en Twitch." >&2
+		NO_TWITCH_LOGIN=1
+	else
+		echo "Error: falta SUPERSTREAM_TWITCH_CLIENT_ID (en el entorno o en .env.local)" >&2
+		exit 1
+	fi
 fi
 
 ./scripts/bundle.sh --no-install
@@ -71,6 +79,9 @@ else
 	printf '## Install\n\nUnzip and move **Super Stream** to Applications.\n' >> "$NOTES"
 fi
 printf '\nRequires macOS 14 or later on Apple Silicon.\n' >> "$NOTES"
+if [ "$NO_TWITCH_LOGIN" = 1 ]; then
+	printf '\nThis build has no Twitch/YouTube one-click sign-in (add the `SUPERSTREAM_*` secrets to the repository to enable it). Stream keys pasted by hand work as usual.\n' >> "$NOTES"
+fi
 
 echo "Paquete: $ZIP"
 echo "Notas: $NOTES"

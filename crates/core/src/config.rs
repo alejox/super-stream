@@ -890,12 +890,16 @@ impl BrowserSource {
         if url.is_empty() {
             return None;
         }
-        if url.starts_with('/') || url.starts_with('~') {
+        let drive_path = url.len() > 2 && url.as_bytes()[1] == b':' && matches!(url.as_bytes()[2], b'\\' | b'/');
+        if url.starts_with('/') || url.starts_with('~') || drive_path {
             let path = if let Some(rest) = url.strip_prefix("~/") {
                 dirs::home_dir()?.join(rest).to_string_lossy().to_string()
             } else {
                 url.to_string()
             };
+            // Windows: `C:\Users\yo\x.html` → `file:///C:/Users/yo/x.html`.
+            let path = path.replace('\\', "/");
+            let path = if path.starts_with('/') { path } else { format!("/{path}") };
             return Some(format!("file://{path}"));
         }
         if url.contains("://") || url.starts_with("about:") || url.starts_with("data:") {
@@ -2416,6 +2420,7 @@ mod canvas_tests {
         assert_eq!(url("http://localhost:3000"), Some("http://localhost:3000".into()));
         assert_eq!(url("/Users/yo/overlay.html"), Some("file:///Users/yo/overlay.html".into()));
         assert!(url("~/overlay.html").unwrap().starts_with("file:///"));
+        assert_eq!(url("C:\\Users\\yo\\overlay.html"), Some("file:///C:/Users/yo/overlay.html".into()));
     }
 
     #[test]
