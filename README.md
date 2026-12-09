@@ -67,6 +67,16 @@ Para iniciar sesión en Twitch o YouTube necesitas tus propias credenciales de a
 
 La web (`web/`) se publica en GitHub Pages con la Action de `.github/workflows/pages.yml` cada vez que cambia en `main`.
 
+
+## Marketplace de overlays
+
+Desde **Fuentes → + → Marketplace de overlays…** (o el menú Emisión) la app
+descarga un catálogo público de packs (escenas, alertas, chats) y añade el que
+elijas como fuente de navegador, ajustado al lienzo. El mismo catálogo se ve en
+[la web](https://alejox.github.io/super-stream/marketplace/) para quien use OBS
+o Streamlabs: cada pack es una página web y el catálogo, un JSON. El formato y
+cómo publicar un pack están en [docs/MARKETPLACE.md](docs/MARKETPLACE.md).
+
 ## Qué cambia respecto a Midulive
 
 Super Stream es un fork de [Midulive](https://github.com/midudev/midulive) con:

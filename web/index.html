@@ -51,6 +51,7 @@
         <a href="#features" data-i18n="navFeatures">Funciones</a>
         <a href="#canvases" data-i18n="navCanvases">Lienzos</a>
         <a href="#performance" data-i18n="navPerf">Rendimiento</a>
+        <a href="marketplace/" data-i18n="navMarket">Marketplace</a>
         <a href="#origin" data-i18n="navOrigin">Origen</a>
         <a href="https://github.com/alejox/super-stream">GitHub</a>
       </nav>
@@ -252,6 +253,28 @@
       </div>
     </section>
 
+    <!-- Marketplace: packs de overlays que se añaden en un clic. -->
+    <section class="market-teaser" id="marketplace" aria-labelledby="market-title">
+      <div class="teaser-grid">
+        <div data-reveal>
+          <p class="kicker" data-i18n="mkKicker">Marketplace</p>
+          <h2 id="market-title" data-i18n="teaserTitle">Escenas y alertas en un clic.</h2>
+          <p class="section-lead" data-i18n="teaserLead">Un catálogo de overlays hechos para Super Stream que también sirve en OBS y Streamlabs: cada pack es una página web y el catálogo, un JSON público. Lo abres desde el menú + de Fuentes, eliges la escena y aparece ajustada al lienzo.</p>
+          <div class="teaser-cta">
+            <a class="btn-grad" href="marketplace/" data-i18n="teaserCta">Ver el marketplace</a>
+            <a class="btn-ghost" href="https://github.com/alejox/super-stream/blob/main/docs/MARKETPLACE.md" data-i18n="teaserFormat">Publicar un pack</a>
+          </div>
+        </div>
+        <a class="teaser-wall" href="marketplace/" aria-label="Marketplace" data-reveal>
+          <img src="marketplace/previews/gta6-escenas-intro.jpg" alt="" loading="lazy">
+          <img src="marketplace/previews/minimal-portada.jpg" alt="" loading="lazy">
+          <img class="tall" src="marketplace/previews/minimal-vertical-intro.jpg" alt="" loading="lazy">
+          <img src="marketplace/previews/pack-gta6.jpg" alt="" loading="lazy">
+          <img src="marketplace/previews/gta6-escenas-juego.jpg" alt="" loading="lazy">
+        </a>
+      </div>
+    </section>
+
     <!-- Origen: la atribución a Midulive que pide su licencia. -->
     <section class="origin" id="origin" aria-labelledby="origin-title" data-reveal>
       <div class="origin-card">
@@ -279,6 +302,7 @@
       <p class="foot-title" id="foot-app">Super Stream</p>
       <ul>
         <li><a data-download href="https://github.com/alejox/super-stream/releases/latest" data-i18n="downloadShort">Descargar</a></li>
+        <li><a href="marketplace/" data-i18n="navMarket">Marketplace</a></li>
         <li><a href="https://github.com/alejox/super-stream/releases" data-i18n="releases">Versiones</a></li>
         <li><a href="https://github.com/alejox/super-stream" data-i18n="sourceCode">Código fuente</a></li>
         <li><a href="https://github.com/alejox/super-stream/blob/main/docs/GUIDE.md" data-i18n="guide">Guía</a></li>

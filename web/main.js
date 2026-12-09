@@ -12,6 +12,30 @@ const EN = {
   navCanvases: "Canvases",
   navPerf: "Performance",
   navOrigin: "Origin",
+  navMarket: "Marketplace",
+  mkKicker: "Marketplace",
+  teaserTitle: "Scenes and alerts in one click.",
+  teaserLead: "A catalog of overlays made for Super Stream that also works in OBS and Streamlabs: every pack is a web page and the catalog a public JSON. Open it from the + menu in Sources, pick the scene and it lands fitted to the canvas.",
+  teaserCta: "Browse the marketplace",
+  teaserFormat: "Publish a pack",
+  mkTitle: "Overlays ready for your stream.",
+  mkLead: "Scenes, alerts and full packs. In Super Stream they are added in one click from the + menu in Sources; in OBS or Streamlabs Desktop, paste the URL as a browser source. One catalog for all of them.",
+  how1t: "Pick a pack.",
+  how1: "Each scene is a page with its parameters: your channel, a title, the minutes for the countdown.",
+  how2t: "In Super Stream, one click.",
+  how2: "Sources → + → Overlay marketplace. Or copy the URL and add it as a browser source in OBS.",
+  how3t: "Tweak and go live.",
+  how3: "Change ?canal= to your channel. Alert packs install from their zip in StreamElements or Streamlabs.",
+  packsTitle: "Packs",
+  filterLabel: "Filter by kind",
+  kindAll: "All",
+  loading: "Loading the catalog…",
+  noteKicker: "Compatibility",
+  noteTitle: "One pack, every program.",
+  noteLead: "The catalog is a public JSON and every pack is a web page: it works in any program with a browser source. In Super Stream a browser source's audio does not go out on the stream, and WebKit does not play WebM VP9 with transparency: for video with alpha, HEVC in .mov. Everything else works as is.",
+  noteFormat: "Catalog format",
+  notePublish: "Publish a pack",
+  footPacks: "Packs",
   language: "Language",
   downloadShort: "Download",
   destinations: "Destinations",
@@ -88,7 +112,7 @@ function setLanguage(lang) {
   const en = lang === "en";
   root.lang = lang;
   root.dataset.lang = lang;
-  document.title = en ? "Super Stream — One stream. Every screen." : ES_TITLE;
+  document.title = en ? root.dataset.titleEn || "Super Stream — One stream. Every screen." : ES_TITLE;
   for (const el of document.querySelectorAll("[data-i18n]")) {
     el.textContent = (en && EN[el.dataset.i18n]) || ES[el.dataset.i18n];
   }

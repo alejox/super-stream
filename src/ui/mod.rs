@@ -6,6 +6,7 @@ mod dialogs;
 mod gpu;
 mod history;
 mod main_view;
+mod marketplace;
 mod measured;
 mod meters;
 mod settings;
@@ -27,7 +28,7 @@ use std::borrow::Cow;
 actions!(
     superstream,
     [
-        Quit, ShowAbout, OpenSettings, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
+        Quit, ShowAbout, OpenSettings, OpenMarketplace, ToggleStream, ToggleRecord, DeleteSelected, NudgeLeft, NudgeRight, NudgeUp, NudgeDown,
         Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, Undo, Redo, CopyItem, PasteItem,
         ToggleChatPanel, ChatZoomIn, ChatZoomOut
     ]
@@ -327,6 +328,8 @@ pub fn set_menus(cx: &mut App) {
             MenuItem::action(tr("Iniciar / detener grabación", "Start / Stop Recording"), ToggleRecord),
             MenuItem::separator(),
             MenuItem::action(tr("Mostrar / ocultar panel de chat", "Show / Hide Chat Panel"), ToggleChatPanel),
+            MenuItem::separator(),
+            MenuItem::action(tr("Marketplace de overlays…", "Overlay Marketplace…"), OpenMarketplace),
         ]),
     ]);
 }
