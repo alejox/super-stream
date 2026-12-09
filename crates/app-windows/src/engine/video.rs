@@ -1,0 +1,697 @@
+//! Hilo de vídeo: mantiene vivas las fuentes de la escena (capturas, cámaras,
+//! imágenes), compone el lienzo a la cadencia del proyecto, lo convierte a
+//! NV12 y lo codifica en H.264 cuando hay emisión o grabación, y deja un frame
+//! BGRA para el preview.
+
+use super::{Command, DestInfo, Preview, Shared, Sink, Stats};
+use crate::config::{Destination, OutputSettings, Scene, Source, SourceKind, VideoSettings};
+use crate::i18n::tr;
+use anyhow::{Context, Result};
+use crossbeam_channel::Receiver;
+use parking_lot::Mutex;
+use platform::camera::{CameraCapture, CameraFrame, CameraHandler};
+use platform::capture::{Capture, FrameHandler, Options, Target};
+use platform::compositor::{Compositor, Layer};
+use platform::encoder::{H264Config, H264Encoder};
+use platform::gpu::{Device, Nv12Converter, Texture};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use superstream_core::flv::{self, StreamInfo};
+use superstream_core::h264;
+use superstream_core::output::{BroadcastOptions, Broadcaster, KeyframeNeed, KeyframeRequester, OutputWorkers};
+use superstream_core::recorder::Recorder;
+
+/// Por qué una fuente no se pinta todavía en Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceSupport {
+    /// Texto, cuenta atrás, chat, navegador, vídeo, alertas: pendientes de este motor.
+    NotYet,
+    /// La pantalla, ventana o cámara no está (desconectada, cerrada).
+    Missing,
+    /// La captura falló (el error va al registro).
+    Failed,
+}
+
+/// Última imagen recibida de una captura, copiada a una textura propia (la del
+/// pool de captura sólo vale durante el aviso).
+struct Latest {
+    device: Device,
+    texture: Mutex<Option<Texture>>,
+    closed: AtomicBool,
+}
+
+impl Latest {
+    fn new(device: &Device) -> Arc<Self> {
+        Arc::new(Self { device: device.clone(), texture: Mutex::new(None), closed: AtomicBool::new(false) })
+    }
+
+    fn texture(&self) -> Option<Texture> {
+        self.texture.lock().clone()
+    }
+}
+
+impl FrameHandler for Latest {
+    fn frame(&self, texture: &Texture, _time_100ns: i64) {
+        let mut own = self.texture.lock();
+        if own.as_ref().is_none_or(|t| t.size() != texture.size()) {
+            let (w, h) = texture.size();
+            match self.device.render_target(w, h) {
+                Ok(t) => *own = Some(t),
+                Err(e) => {
+                    log::warn!("Captura: {e:#}");
+                    return;
+                }
+            }
+        }
+        if let Some(t) = own.as_ref() {
+            self.device.copy(t, texture);
+        }
+    }
+
+    fn closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+impl CameraHandler for Latest {
+    fn frame(&self, frame: &CameraFrame<'_>) {
+        let mut own = self.texture.lock();
+        let result = match own.as_ref() {
+            Some(t) if t.size() == (frame.width, frame.height) => self.device.update_bgra(t, frame.bgra, frame.stride),
+            _ => self.device.texture_from_bgra(frame.width, frame.height, frame.bgra, frame.stride).map(|t| *own = Some(t)),
+        };
+        if let Err(e) = result {
+            log::warn!("Cámara: {e:#}");
+        }
+    }
+
+    fn stopped(&self, error: Option<String>) {
+        if let Some(e) = error {
+            log::warn!("Cámara detenida: {e}");
+        }
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+enum Live {
+    Capture { _capture: Capture, latest: Arc<Latest> },
+    Camera { _camera: CameraCapture, latest: Arc<Latest> },
+    Still(Texture),
+    Unsupported(SourceSupport),
+}
+
+impl Live {
+    fn texture(&self) -> Option<Texture> {
+        match self {
+            Live::Capture { latest, .. } | Live::Camera { latest, .. } => latest.texture(),
+            Live::Still(t) => Some(t.clone()),
+            Live::Unsupported(_) => None,
+        }
+    }
+
+    fn closed(&self) -> bool {
+        match self {
+            Live::Capture { latest, .. } | Live::Camera { latest, .. } => latest.closed.load(Ordering::Acquire),
+            _ => false,
+        }
+    }
+}
+
+/// Codificador en marcha mientras hay emisión o grabación.
+struct Encoding {
+    encoder: H264Encoder,
+    converter: Nv12Converter,
+    nv12: Texture,
+    /// `avcC` ya enviado (cambia si el codificador cambia de SPS/PPS).
+    avcc: Option<Vec<u8>>,
+    started: Instant,
+    bytes: u64,
+    bytes_at: Instant,
+}
+
+struct Engine {
+    rx: Receiver<Command>,
+    shared: Arc<Shared>,
+    device: Device,
+    compositor: Compositor,
+    canvas: Texture,
+    video: VideoSettings,
+    output: OutputSettings,
+    scene: Scene,
+    live: HashMap<u64, (SourceKind, Live)>,
+    encoding: Option<Encoding>,
+    frames: u32,
+    frames_at: Instant,
+    fps: f32,
+    preview_seq: u64,
+    error: Option<String>,
+}
+
+pub fn run(rx: Receiver<Command>, shared: Arc<Shared>, scene: Scene, video: VideoSettings, output: OutputSettings) {
+    let _com = platform::com::ComThread::multithreaded();
+    let _mf = match platform::com::MediaFoundation::start() {
+        Ok(mf) => Some(mf),
+        Err(e) => {
+            log::error!("Media Foundation: {e:#}");
+            None
+        }
+    };
+    let _mmcss = platform::process::MmcssThread::join("Games");
+    superstream_core::threads::set_current(superstream_core::threads::Priority::Realtime);
+    let device = match Device::new() {
+        Ok(d) => d,
+        Err(e) => {
+            shared.stats.lock().error = Some(trf!("Sin Direct3D 11: {e:#}", "No Direct3D 11: {e:#}"));
+            log::error!("Direct3D 11: {e:#}");
+            // Sin GPU no hay motor; la interfaz sigue para mostrar el error.
+            while !matches!(rx.recv(), Ok(Command::Quit) | Err(_)) {}
+            return;
+        }
+    };
+    let compositor = match Compositor::new(&device) {
+        Ok(c) => c,
+        Err(e) => {
+            shared.stats.lock().error = Some(trf!("Compositor: {e:#}", "Compositor: {e:#}"));
+            log::error!("Compositor: {e:#}");
+            while !matches!(rx.recv(), Ok(Command::Quit) | Err(_)) {}
+            return;
+        }
+    };
+    let canvas = match device.render_target(video.width, video.height) {
+        Ok(t) => t,
+        Err(e) => {
+            shared.stats.lock().error = Some(e.to_string());
+            while !matches!(rx.recv(), Ok(Command::Quit) | Err(_)) {}
+            return;
+        }
+    };
+    {
+        let mut stats = shared.stats.lock();
+        stats.adapter = device.adapter_name().to_string();
+        stats.capture_supported = platform::capture::is_supported();
+    }
+    let now = Instant::now();
+    let mut engine = Engine {
+        rx,
+        shared,
+        device,
+        compositor,
+        canvas,
+        video,
+        output,
+        scene,
+        live: HashMap::new(),
+        encoding: None,
+        frames: 0,
+        frames_at: now,
+        fps: 0.0,
+        preview_seq: 0,
+        error: None,
+    };
+    engine.rebuild_sources();
+    engine.main_loop();
+}
+
+impl Engine {
+    fn main_loop(&mut self) {
+        let mut next = Instant::now();
+        let mut tick: u64 = 0;
+        loop {
+            while let Ok(command) = self.rx.try_recv() {
+                if !self.handle(command) {
+                    self.stop_all();
+                    return;
+                }
+            }
+            let period = Duration::from_secs_f64(1.0 / self.video.fps.max(1) as f64);
+            self.frame(tick);
+            tick += 1;
+            next += period;
+            let now = Instant::now();
+            if next < now - period * 2 {
+                next = now; // nos quedamos atrás: no intentamos recuperar los frames perdidos
+            }
+            if let Some(wait) = next.checked_duration_since(now) {
+                std::thread::sleep(wait);
+            }
+        }
+    }
+
+    /// `false`: salir.
+    fn handle(&mut self, command: Command) -> bool {
+        match command {
+            Command::Scene(scene) => {
+                self.scene = scene;
+                self.rebuild_sources();
+            }
+            Command::Video(video, output) => {
+                let resize = (video.width, video.height) != (self.video.width, self.video.height);
+                if resize && self.encoding.is_none() {
+                    match self.device.render_target(video.width, video.height) {
+                        Ok(canvas) => self.canvas = canvas,
+                        Err(e) => log::error!("Lienzo: {e:#}"),
+                    }
+                }
+                if let Some(enc) = &mut self.encoding
+                    && output.video_bitrate_kbps != self.output.video_bitrate_kbps
+                {
+                    enc.encoder.set_bitrate(output.video_bitrate_kbps);
+                }
+                self.video = video;
+                self.output = output;
+            }
+            Command::Audio(..) => {}
+            Command::StartStream(destinations) => self.start_stream(&destinations),
+            Command::StopStream => self.stop_stream(),
+            Command::StartRecord(dir) => self.start_record(&dir),
+            Command::StopRecord => self.stop_record(),
+            Command::Quit => return false,
+        }
+        true
+    }
+
+    fn info(&self) -> StreamInfo {
+        StreamInfo {
+            width: self.video.width,
+            height: self.video.height,
+            fps: self.video.fps,
+            video_kbps: self.output.video_bitrate_kbps,
+            audio_kbps: self.output.audio_bitrate_kbps,
+            hevc: false,
+        }
+    }
+
+    /// Abre la sesión compartida (cabeceras, hilos, reloj) si no hay otra.
+    fn ensure_sink<'a>(&self, sink: &'a mut Option<Sink>) -> &'a mut Sink {
+        sink.get_or_insert_with(|| {
+            let mut headers = superstream_core::output::Headers::default();
+            let info = self.info();
+            headers.update(&flv::metadata_packet(&info));
+            headers.update(&flv::audio_sequence_header());
+            Sink {
+                broadcaster: None,
+                recorder: None,
+                workers: OutputWorkers::default(),
+                headers,
+                info,
+                started: Instant::now(),
+                stream_started: None,
+                record_started: None,
+                keyframe: Arc::new(AtomicBool::new(false)),
+            }
+        })
+    }
+
+    fn requester(flag: &Arc<AtomicBool>) -> KeyframeRequester {
+        let flag = flag.clone();
+        Arc::new(move |_track: Option<u8>, _need: KeyframeNeed| flag.store(true, Ordering::Release))
+    }
+
+    fn start_stream(&mut self, destinations: &[Destination]) {
+        let enabled: Vec<Destination> = destinations.iter().filter(|d| d.enabled).cloned().collect();
+        if enabled.is_empty() {
+            self.error = Some(tr("Activa al menos un destino", "Enable at least one destination").to_string());
+            return;
+        }
+        let options = BroadcastOptions {
+            hevc: false,
+            auto_reconnect: self.output.auto_reconnect,
+            // Como en macOS: los destinos normales reintentan mientras dure la emisión.
+            max_reconnect_attempts: None,
+            video_tracks: 1,
+        };
+        let shared = self.shared.clone();
+        let mut guard = shared.sink.lock();
+        let sink = self.ensure_sink(&mut guard);
+        if sink.broadcaster.is_some() {
+            return;
+        }
+        let requester = Self::requester(&sink.keyframe);
+        sink.broadcaster = Some(Broadcaster::start(sink.workers.clone(), &enabled, options, sink.headers.clone(), requester));
+        sink.stream_started = Some(Instant::now());
+        sink.keyframe.store(true, Ordering::Release);
+        self.error = None;
+        log::info!("Emisión a {} destino(s)", enabled.len());
+    }
+
+    fn stop_stream(&mut self) {
+        let shared = self.shared.clone();
+        let mut guard = shared.sink.lock();
+        if let Some(sink) = guard.as_mut() {
+            if let Some(b) = sink.broadcaster.take() {
+                b.stop();
+            }
+            sink.stream_started = None;
+            if !sink.active() {
+                let workers = guard.take().map(|s| s.workers);
+                drop(guard);
+                self.encoding = None;
+                if let Some(workers) = workers {
+                    platform::process::spawn_detached("superstream-close", move || workers.wait());
+                }
+            }
+        }
+    }
+
+    fn start_record(&mut self, dir: &str) {
+        let shared = self.shared.clone();
+        let mut guard = shared.sink.lock();
+        let sink = self.ensure_sink(&mut guard);
+        if sink.recorder.is_some() {
+            return;
+        }
+        let requester = Self::requester(&sink.keyframe);
+        match Recorder::start(dir, sink.info.clone(), sink.headers.clone(), requester, &sink.workers) {
+            Ok(recorder) => {
+                log::info!("Grabando en {}", recorder.path.display());
+                sink.recorder = Some(recorder);
+                sink.record_started = Some(Instant::now());
+                sink.keyframe.store(true, Ordering::Release);
+                self.error = None;
+            }
+            Err(e) => {
+                log::error!("Grabación: {e:#}");
+                self.error = Some(format!("{e:#}"));
+                if !sink.active() {
+                    *guard = None;
+                }
+            }
+        }
+    }
+
+    fn stop_record(&mut self) {
+        let shared = self.shared.clone();
+        let mut guard = shared.sink.lock();
+        if let Some(sink) = guard.as_mut() {
+            drop(sink.recorder.take()); // cerrar el canal termina el MP4
+            sink.record_started = None;
+            if !sink.active() {
+                let workers = guard.take().map(|s| s.workers);
+                drop(guard);
+                self.encoding = None;
+                if let Some(workers) = workers {
+                    platform::process::spawn_detached("superstream-close", move || workers.wait());
+                }
+            }
+        }
+    }
+
+    fn stop_all(&mut self) {
+        self.stop_stream();
+        self.stop_record();
+        self.live.clear();
+    }
+
+    /// Crea las fuentes nuevas de la escena y suelta las que ya no están.
+    fn rebuild_sources(&mut self) {
+        let wanted: HashMap<u64, SourceKind> = self.scene.sources.iter().map(|s| (s.id, s.kind.clone())).collect();
+        self.live.retain(|id, (kind, live)| wanted.get(id) == Some(kind) && !live.closed());
+        for source in &self.scene.sources {
+            if self.live.contains_key(&source.id) {
+                continue;
+            }
+            let live = self.open(source);
+            self.live.insert(source.id, (source.kind.clone(), live));
+        }
+    }
+
+    fn open(&self, source: &Source) -> Live {
+        let result: Result<Live> = match &source.kind {
+            SourceKind::Display { display_id, show_cursor, uuid } => {
+                let displays = platform::display::displays();
+                let display = displays
+                    .iter()
+                    .find(|d| uuid.as_deref() == Some(d.device.as_str()))
+                    .or_else(|| displays.iter().find(|d| d.id as u32 == *display_id));
+                match display {
+                    Some(d) => self.capture(Target::Display(d.id), *show_cursor),
+                    None => Ok(Live::Unsupported(SourceSupport::Missing)),
+                }
+            }
+            SourceKind::Window { window_id, title } => {
+                let windows = platform::display::windows();
+                let window = windows
+                    .iter()
+                    .find(|w| w.id as u32 == *window_id)
+                    .or_else(|| windows.iter().find(|w| &w.title == title));
+                match window {
+                    Some(w) => self.capture(Target::Window(w.id), false),
+                    None => Ok(Live::Unsupported(SourceSupport::Missing)),
+                }
+            }
+            SourceKind::Camera { device_id } => {
+                let latest = Latest::new(&self.device);
+                CameraCapture::start(device_id, (1280, 720), latest.clone())
+                    .map(|camera| Live::Camera { _camera: camera, latest })
+                    .or_else(|e| {
+                        log::warn!("Cámara {device_id}: {e:#}");
+                        Ok(Live::Unsupported(SourceSupport::Missing))
+                    })
+            }
+            SourceKind::Image { path } => load_image(&self.device, path).map(Live::Still),
+            SourceKind::Color { rgb } => {
+                let bgra = [(*rgb & 0xFF) as u8, (*rgb >> 8 & 0xFF) as u8, (*rgb >> 16 & 0xFF) as u8, 255];
+                self.device.texture_from_bgra(1, 1, &bgra, 4).map(Live::Still)
+            }
+            _ => Ok(Live::Unsupported(SourceSupport::NotYet)),
+        };
+        result.unwrap_or_else(|e| {
+            log::warn!("Fuente «{}»: {e:#}", source.name);
+            self.shared.stats.lock().error = Some(format!("{}: {e:#}", source.name));
+            Live::Unsupported(SourceSupport::Failed)
+        })
+    }
+
+    fn capture(&self, target: Target, cursor: bool) -> Result<Live> {
+        let latest = Latest::new(&self.device);
+        let options = Options { cursor, ..Options::default() };
+        let capture = Capture::start(&self.device, target, &options, latest.clone()).context("Windows.Graphics.Capture")?;
+        Ok(Live::Capture { _capture: capture, latest })
+    }
+
+    fn frame(&mut self, tick: u64) {
+        // Fuentes que se cerraron (ventana cerrada, cámara desconectada): se reintentan.
+        if self.live.values().any(|(_, l)| l.closed()) {
+            self.rebuild_sources();
+        }
+        let mut layers = Vec::with_capacity(self.scene.sources.len());
+        let mut textures = Vec::with_capacity(self.scene.sources.len());
+        for source in self.scene.sources.iter().filter(|s| s.visible) {
+            let Some((_, live)) = self.live.get(&source.id) else { continue };
+            if let Some(texture) = live.texture() {
+                textures.push(texture);
+                layers.push(layer_for(source, textures.last().unwrap()));
+            }
+        }
+        let refs: Vec<(&Texture, Layer)> = textures.iter().zip(layers).collect();
+        if let Err(e) = self.compositor.compose(&self.canvas, [0.0, 0.0, 0.0, 1.0], &refs) {
+            log::warn!("Compositor: {e:#}");
+        }
+        drop(refs);
+        self.encode();
+        self.frames += 1;
+        if tick % 3 == 0 {
+            self.publish_preview();
+        }
+        if self.frames_at.elapsed() >= Duration::from_secs(1) {
+            self.fps = self.frames as f32 / self.frames_at.elapsed().as_secs_f32();
+            self.frames = 0;
+            self.frames_at = Instant::now();
+            self.publish_stats();
+        }
+    }
+
+    fn encode(&mut self) {
+        let shared = self.shared.clone();
+        let (started, keyframe) = {
+            let guard = shared.sink.lock();
+            match guard.as_ref().filter(|s| s.active()) {
+                Some(s) => (s.started, s.keyframe.swap(false, Ordering::AcqRel)),
+                None => {
+                    self.encoding = None;
+                    return;
+                }
+            }
+        };
+        if self.encoding.as_ref().is_some_and(|e| e.started != started) {
+            self.encoding = None;
+        }
+        if self.encoding.is_none() {
+            match self.open_encoder(started) {
+                Ok(enc) => {
+                    log::info!("Codificador: {} ({})", enc.encoder.name(), if enc.encoder.is_hardware() { "hardware" } else { "software" });
+                    self.encoding = Some(enc);
+                }
+                Err(e) => {
+                    log::error!("H.264: {e:#}");
+                    self.error = Some(format!("{e:#}"));
+                    // Sin codificador no hay emisión posible: se cierra la sesión.
+                    self.stop_stream();
+                    self.stop_record();
+                    return;
+                }
+            }
+        }
+        let Some(enc) = self.encoding.as_mut() else { return };
+        if keyframe {
+            enc.encoder.request_keyframe();
+        }
+        if let Err(e) = enc.converter.convert(&self.canvas, &enc.nv12) {
+            log::warn!("NV12: {e:#}");
+            return;
+        }
+        let pts = (enc.started.elapsed().as_nanos() / 100) as i64;
+        let frames = match enc.encoder.encode(&enc.nv12, pts) {
+            Ok(frames) => frames,
+            Err(e) => {
+                log::warn!("encode: {e:#}");
+                return;
+            }
+        };
+        if frames.is_empty() {
+            return;
+        }
+        let mut guard = shared.sink.lock();
+        let Some(sink) = guard.as_mut() else { return };
+        for frame in frames {
+            let mut unit = h264::parse_access_unit(&frame.data);
+            if let (Some(sps), Some(pps)) = (&unit.sps, &unit.pps) {
+                let avcc = h264::decoder_configuration(sps, pps);
+                if enc.avcc.as_ref() != Some(&avcc) {
+                    sink.push(&flv::video_sequence_header_track(&avcc, false, 0));
+                    enc.avcc = Some(avcc);
+                }
+            }
+            if enc.avcc.is_none() {
+                continue; // nada se envía antes de las cabeceras
+            }
+            h264::strip_sei(&mut unit);
+            let ts_ms = (frame.dts_100ns / 10_000).max(0) as u32;
+            let cts_ms = ((frame.pts_100ns - frame.dts_100ns) / 10_000) as i32;
+            let len = h264::avcc_len(&unit);
+            enc.bytes += len as u64;
+            if let Some(pkt) = flv::video_frame_track(len, frame.keyframe, ts_ms, cts_ms, false, 0, |dst| {
+                h264::write_avcc(&unit, dst);
+                true
+            }) {
+                sink.push(&pkt);
+            }
+        }
+    }
+
+    fn open_encoder(&self, started: Instant) -> Result<Encoding> {
+        let config = H264Config {
+            width: self.video.width,
+            height: self.video.height,
+            fps: self.video.fps,
+            bitrate_kbps: self.output.video_bitrate_kbps,
+            keyframe_secs: self.output.keyframe_interval_sec.max(1),
+            hardware_only: false,
+        };
+        let encoder = H264Encoder::new(&self.device, &config)?;
+        let converter = self.device.nv12_converter(config.width, config.height)?;
+        let nv12 = self.device.nv12_target(config.width, config.height)?;
+        Ok(Encoding { encoder, converter, nv12, avcc: None, started, bytes: 0, bytes_at: Instant::now() })
+    }
+
+    fn publish_preview(&mut self) {
+        match self.device.read_bgra(&self.canvas) {
+            Ok(bgra) => {
+                self.preview_seq += 1;
+                let (width, height) = self.canvas.size();
+                *self.shared.preview.lock() = Preview { seq: self.preview_seq, width, height, bgra };
+                self.shared.preview_seq.store(self.preview_seq, Ordering::Release);
+            }
+            Err(e) => log::warn!("Preview: {e:#}"),
+        }
+    }
+
+    fn publish_stats(&mut self) {
+        let mut kbps = 0;
+        let mut encoder = String::new();
+        let mut hardware = false;
+        if let Some(enc) = &mut self.encoding {
+            let secs = enc.bytes_at.elapsed().as_secs_f64().max(0.001);
+            kbps = (enc.bytes as f64 * 8.0 / 1000.0 / secs) as u32;
+            enc.bytes = 0;
+            enc.bytes_at = Instant::now();
+            encoder = enc.encoder.name().to_string();
+            hardware = enc.encoder.is_hardware();
+        }
+        let unsupported: Vec<(u64, SourceSupport)> =
+            self.live.iter().filter_map(|(id, (_, l))| match l { Live::Unsupported(s) => Some((*id, *s)), _ => None }).collect();
+        let guard = self.shared.sink.lock();
+        let mut stats = Stats {
+            fps: self.fps,
+            kbps,
+            encoder,
+            hardware,
+            error: self.error.clone(),
+            unsupported,
+            ..Stats::default()
+        };
+        if let Some(sink) = guard.as_ref() {
+            stats.streaming = sink.broadcaster.is_some();
+            stats.recording = sink.recorder.is_some();
+            stats.stream_secs = sink.stream_started.map_or(0, |t| t.elapsed().as_secs());
+            stats.record_secs = sink.record_started.map_or(0, |t| t.elapsed().as_secs());
+            if let Some(b) = &sink.broadcaster {
+                stats.destinations = b
+                    .statuses()
+                    .iter()
+                    .map(|s| DestInfo {
+                        id: s.id,
+                        state: s.state(),
+                        kbps: s.kbps.load(Ordering::Relaxed),
+                        dropped: s.dropped_frames.load(Ordering::Relaxed),
+                    })
+                    .collect();
+            }
+            if let Some(r) = &sink.recorder {
+                stats.record_path = Some(r.path.display().to_string());
+                stats.record_bytes = r.bytes.load(Ordering::Relaxed);
+                stats.record_dropped = r.dropped.load(Ordering::Relaxed);
+                if let Some(e) = r.error.lock().clone() {
+                    stats.error = Some(e);
+                }
+            }
+        }
+        drop(guard);
+        let mut shared = self.shared.stats.lock();
+        stats.adapter = std::mem::take(&mut shared.adapter);
+        stats.capture_supported = shared.capture_supported;
+        *shared = stats;
+    }
+}
+
+/// Capa del compositor para una fuente: rectángulo del lienzo, recorte en
+/// fracciones de la imagen original y opacidad.
+fn layer_for(source: &Source, texture: &Texture) -> Layer {
+    let (tw, th) = texture.size();
+    let (tw, th) = (tw.max(1) as f32, th.max(1) as f32);
+    let c = source.crop;
+    let crop = [
+        (c.left / tw).clamp(0.0, 1.0),
+        (c.top / th).clamp(0.0, 1.0),
+        ((tw - c.left - c.right) / tw).clamp(0.0, 1.0),
+        ((th - c.top - c.bottom) / th).clamp(0.0, 1.0),
+    ];
+    Layer { dst: [source.x, source.y, source.w, source.h], crop, opacity: source.opacity, flip_h: false, flip_v: false, rotation_deg: 0.0 }
+}
+
+/// Carga una imagen y la sube premultiplicada en BGRA.
+fn load_image(device: &Device, path: &str) -> Result<Texture> {
+    let image = image::open(path).with_context(|| trf!("No se pudo abrir {path}", "Could not open {path}"))?.to_rgba8();
+    let (w, h) = image.dimensions();
+    let mut bgra = image.into_raw();
+    for px in bgra.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        let (r, g, b) = ((px[0] as u32 * a / 255) as u8, (px[1] as u32 * a / 255) as u8, (px[2] as u32 * a / 255) as u8);
+        px[0] = b;
+        px[1] = g;
+        px[2] = r;
+    }
+    device.texture_from_bgra(w, h, &bgra, w as usize * 4)
+}

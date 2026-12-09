@@ -1,0 +1,57 @@
+name: Windows
+
+# Compila Super Stream para Windows en cada cambio que toque el núcleo, la
+# capa de Windows o la app de Windows, y deja el .exe como artefacto.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "vendor/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "vendor/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+
+      - name: Test the shared core and the Windows layer
+        run: cargo test -p superstream-core -p superstream-platform-windows
+
+      - name: Build Super Stream for Windows
+        run: cargo build --release -p superstream-windows
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/superstream.exe "dist/SuperStream.exe"
+          Copy-Item LICENSE, NOTICE.md, docs/WINDOWS.md dist/
+          Compress-Archive -Path dist/* -DestinationPath SuperStream-windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SuperStream-windows-x64
+          path: SuperStream-windows-x64.zip
+          if-no-files-found: error

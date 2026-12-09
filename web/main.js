@@ -48,6 +48,7 @@ const EN = {
   source: "View the code",
   version: "Version",
   requires: "macOS 14+ · Apple Silicon",
+  windows: "Windows: in progress",
   free: "Free · GPL-3.0",
   t1: "Multistream",
   t2: "Horizontal + vertical at once",

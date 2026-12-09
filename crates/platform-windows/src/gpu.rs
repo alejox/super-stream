@@ -119,6 +119,18 @@ impl Device {
         Ok(Texture { raw: texture.ok_or_else(|| anyhow!("CreateTexture2D sin textura"))?, width, height, format: DXGI_FORMAT_B8G8R8A8_UNORM })
     }
 
+    /// Sustituye el contenido de una textura BGRA con píxeles de la CPU (cámaras).
+    pub fn update_bgra(&self, texture: &Texture, bgra: &[u8], stride: usize) -> Result<()> {
+        let (width, height) = texture.size();
+        if !texture.is_bgra() || bgra.len() < stride * height as usize || stride < width as usize * 4 {
+            return Err(anyhow!("update_bgra: {width}×{height} con {} bytes (stride {stride})", bgra.len()));
+        }
+        // SAFETY: `bgra` tiene al menos stride×height bytes (comprobado arriba) y la
+        // textura es de este dispositivo; el contexto va con protección multihilo.
+        unsafe { self.context.UpdateSubresource(&texture.raw, 0, None, bgra.as_ptr().cast(), stride as u32, 0) };
+        Ok(())
+    }
+
     fn texture(&self, width: u32, height: u32, format: DXGI_FORMAT, bind: D3D11_BIND_FLAG, misc: D3D11_RESOURCE_MISC_FLAG) -> Result<Texture> {
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return Err(anyhow!("tamaño de textura no válido: {width}×{height}"));

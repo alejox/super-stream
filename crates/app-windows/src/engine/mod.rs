@@ -1,0 +1,171 @@
+//! Motor de Windows: un hilo de vídeo (captura → compositor D3D11 → NV12 →
+//! H.264 por Media Foundation) y uno de audio (WASAPI → mezcla → AAC). Los
+//! paquetes codificados van al repartidor RTMP y al grabador MP4 del núcleo,
+//! que son los mismos que en macOS.
+
+mod audio;
+mod video;
+
+use crate::config::{AudioSettings, Destination, OutputSettings, Scene, VideoSettings};
+use crossbeam_channel::{Sender, unbounded};
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
+use superstream_core::flv::{MediaPacket, StreamInfo};
+use superstream_core::output::{Broadcaster, DestState, Headers, OutputWorkers};
+use superstream_core::recorder::Recorder;
+
+pub use video::SourceSupport;
+
+/// Órdenes del hilo de la interfaz al motor.
+pub enum Command {
+    Scene(Scene),
+    Video(VideoSettings, OutputSettings),
+    Audio(AudioSettings, OutputSettings),
+    StartStream(Vec<Destination>),
+    StopStream,
+    StartRecord(String),
+    StopRecord,
+    Quit,
+}
+
+/// Estado de un destino para el panel.
+#[derive(Clone, Debug)]
+pub struct DestInfo {
+    pub id: u64,
+    pub state: DestState,
+    pub kbps: u32,
+    pub dropped: u64,
+}
+
+/// Lo que la interfaz muestra del motor. Se copia entera al leerla.
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub fps: f32,
+    pub kbps: u32,
+    pub encoder: String,
+    pub hardware: bool,
+    pub adapter: String,
+    pub streaming: bool,
+    pub recording: bool,
+    pub stream_secs: u64,
+    pub record_secs: u64,
+    pub destinations: Vec<DestInfo>,
+    pub record_path: Option<String>,
+    pub record_bytes: u64,
+    pub record_dropped: u64,
+    /// Nivel de pico (dBFS) del micro y del sistema.
+    pub levels: [f32; 2],
+    pub capture_supported: bool,
+    pub error: Option<String>,
+    /// Fuentes de la escena que este motor aún no pinta (id → por qué).
+    pub unsupported: Vec<(u64, SourceSupport)>,
+}
+
+/// Último frame del lienzo para el preview (BGRA, sin stride).
+#[derive(Default)]
+pub struct Preview {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// La emisión y la grabación en marcha: comparten codificador y cabeceras.
+pub struct Sink {
+    pub broadcaster: Option<Broadcaster>,
+    pub recorder: Option<Recorder>,
+    pub workers: OutputWorkers,
+    pub headers: Headers,
+    pub info: StreamInfo,
+    pub started: Instant,
+    pub stream_started: Option<Instant>,
+    pub record_started: Option<Instant>,
+    /// Alguien pidió un keyframe (un destino que arranca o se reconecta).
+    pub keyframe: Arc<AtomicBool>,
+}
+
+impl Sink {
+    fn active(&self) -> bool {
+        self.broadcaster.is_some() || self.recorder.is_some()
+    }
+
+    fn push(&mut self, pkt: &MediaPacket) {
+        self.headers.update(pkt);
+        if let Some(b) = &self.broadcaster {
+            b.push(pkt);
+        }
+        if let Some(r) = &self.recorder {
+            r.push(pkt);
+        }
+    }
+}
+
+pub struct Shared {
+    stats: Mutex<Stats>,
+    preview: Mutex<Preview>,
+    preview_seq: AtomicU64,
+    sink: Mutex<Option<Sink>>,
+}
+
+pub struct Engine {
+    tx: Sender<Command>,
+    shared: Arc<Shared>,
+    audio: audio::Control,
+}
+
+impl Engine {
+    pub fn start(scene: Scene, video: VideoSettings, output: OutputSettings, audio: AudioSettings) -> Self {
+        let shared = Arc::new(Shared {
+            stats: Mutex::new(Stats::default()),
+            preview: Mutex::new(Preview::default()),
+            preview_seq: AtomicU64::new(0),
+            sink: Mutex::new(None),
+        });
+        let (tx, rx) = unbounded();
+        let audio_control = audio::start(shared.clone(), audio, output.audio_bitrate_kbps);
+        let video_shared = shared.clone();
+        platform::process::spawn_detached("superstream-video", move || {
+            video::run(rx, video_shared, scene, video, output);
+        });
+        Self { tx, shared, audio: audio_control }
+    }
+
+    pub fn send(&self, command: Command) {
+        if let Command::Audio(settings, output) = &command {
+            self.audio.update(settings.clone(), output.audio_bitrate_kbps);
+            return;
+        }
+        let _ = self.tx.send(command);
+    }
+
+    pub fn stats(&self) -> Stats {
+        let mut stats = self.shared.stats.lock().clone();
+        stats.levels = self.audio.levels();
+        stats
+    }
+
+    /// Nuevo frame de preview si lo hay desde `seen`.
+    pub fn preview_since(&self, seen: u64) -> Option<(u64, u32, u32, Vec<u8>)> {
+        if self.shared.preview_seq.load(Ordering::Acquire) == seen {
+            return None;
+        }
+        let preview = self.shared.preview.lock();
+        if preview.seq == seen || preview.bgra.is_empty() {
+            return None;
+        }
+        Some((preview.seq, preview.width, preview.height, preview.bgra.clone()))
+    }
+
+    pub fn shutdown(&self) {
+        self.audio.stop();
+        let _ = self.tx.send(Command::Quit);
+    }
+}
+
+/// Pico en dBFS de un bloque de muestras.
+pub fn peak_db(samples: &[f32]) -> f32 {
+    let peak = samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+    if peak <= 1e-6 { -96.0 } else { 20.0 * peak.log10() }
+}

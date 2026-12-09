@@ -56,12 +56,23 @@ Medido con el motor de Midulive (el mismo que usa Super Stream) frente a OBS Stu
 
 Requiere macOS 14 o superior con Apple Silicon.
 
+**Windows** está en marcha con un motor propio (Direct3D 11, Media Foundation,
+WASAPI) sobre el mismo núcleo y la misma interfaz: ya captura, compone, emite y
+graba. Cada release incluye `SuperStream-…-windows-x64.zip`; qué funciona y
+qué falta está en [docs/WINDOWS.md](docs/WINDOWS.md).
+
 ## Compilar desde el código
 
 ```sh
 git clone https://github.com/alejox/super-stream && cd super-stream
-cargo run --release
+cargo run --release                        # macOS
+cargo run --release -p superstream-windows # Windows
 ```
+
+El repositorio es un *workspace*: `crates/core` (todo lo portable: config,
+RTMP, FLV, MP4, Twitch, YouTube), `crates/platform` (macOS),
+`crates/platform-windows` y `crates/app-windows` (Windows), y `src/` (la app de
+macOS).
 
 Para iniciar sesión en Twitch o YouTube necesitas tus propias credenciales de app en `.env.local` (`SUPERSTREAM_TWITCH_CLIENT_ID`, `SUPERSTREAM_YOUTUBE_CLIENT_ID`, `SUPERSTREAM_YOUTUBE_CLIENT_SECRET`): ver [Development](docs/DEVELOPMENT.md#platform-credentials).
 

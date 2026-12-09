@@ -4,6 +4,7 @@
 //! - [`config`]: escenas, fuentes, destinos y ajustes (el archivo de configuración).
 //! - [`i18n`]: español e inglés.
 //! - [`flv`] y [`rtmp`]: empaquetado y envío del directo.
+//! - [`h264`]: Annex B → AVCC y `avcC` (lo que entregan los codificadores de Windows).
 //! - [`output`]: reparto del flujo codificado a N destinos, con reconexión.
 //! - [`recorder`]: grabación MP4 que sobrevive a un cierre brusco.
 //! - [`disk`]: espacio libre (Unix aquí; Windows pone su gancho).
@@ -20,6 +21,7 @@ pub mod i18n;
 pub mod config;
 pub mod disk;
 pub mod flv;
+pub mod h264;
 pub mod output;
 pub mod recorder;
 pub mod rtmp;

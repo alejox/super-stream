@@ -1,0 +1,25 @@
+[package]
+name = "superstream-windows"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "Super Stream para Windows: motor Direct3D 11 / Media Foundation sobre el núcleo compartido"
+
+[[bin]]
+name = "superstream"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+bytes = "1.12.1"
+crossbeam-channel = "0.5.17"
+gpui-kit = "0.10.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+log = "0.4.35"
+parking_lot = "0.13.0"
+smallvec = "1"
+superstream-core = { path = "../core" }
+
+[target.'cfg(windows)'.dependencies]
+platform = { package = "superstream-platform-windows", path = "../platform-windows" }

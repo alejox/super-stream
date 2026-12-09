@@ -6816,6 +6816,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "superstream-windows"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crossbeam-channel",
+ "gpui-kit",
+ "image",
+ "log",
+ "parking_lot 0.13.0",
+ "smallvec",
+ "superstream-core",
+ "superstream-platform-windows",
+]
+
+[[package]]
 name = "svg_fmt"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

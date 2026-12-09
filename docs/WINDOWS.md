@@ -1,0 +1,110 @@
+# Super Stream para Windows
+
+Super Stream nació en macOS (Metal, VideoToolbox, ScreenCaptureKit). La
+versión para Windows no es una capa de compatibilidad: tiene su propio motor,
+escrito para Windows, y comparte con la de Mac todo lo que no depende del
+sistema. Este documento explica cómo está hecha, qué funciona ya y qué falta.
+
+## Qué comparten las dos versiones
+
+| Pieza | Dónde vive | Mac | Windows |
+|---|---|---|---|
+| Configuración (escenas, fuentes, destinos, ajustes) | `crates/core/src/config.rs` | ✓ | ✓ |
+| Empaquetado FLV / Enhanced RTMP | `crates/core/src/flv.rs`, `rtmp.rs` | ✓ | ✓ |
+| Reparto a N destinos con reconexión | `crates/core/src/output.rs` | ✓ | ✓ |
+| Grabación MP4 a prueba de cierres | `crates/core/src/recorder.rs` | ✓ | ✓ |
+| Twitch (chat, EventSub, Enhanced Broadcasting) y YouTube | `crates/core/src/twitch`, `youtube` | ✓ | ✓ (API; el inicio de sesión en la app llega después) |
+| Idioma (español / inglés) | `crates/core/src/i18n.rs` | ✓ | ✓ |
+| Interfaz (GPUI) y tema «Super Stream» | `src/ui` (Mac) y `crates/app-windows/src/ui` | ✓ | ✓ |
+| Marketplace de overlays | `web/marketplace/catalog.json` | ✓ | ✓ (la web; en la app cuando haya fuente de navegador) |
+
+El núcleo (`superstream-core`) es Rust portable sin `unsafe` y se prueba en
+Linux, macOS y Windows (`cargo test -p superstream-core`). Lo que necesita del
+sistema (prioridad de los hilos, espacio libre en disco) lo pide a través de
+ganchos que cada app instala al arrancar (`core::threads`, `core::disk`).
+
+### El puente para los packs
+
+Un pack del marketplace es una página web más una entrada en el catálogo JSON.
+La app de Mac lo carga como fuente de navegador; OBS y Streamlabs como *Browser
+Source*; la app de Windows hará lo mismo con WebView2. El pack no sabe en qué
+sistema corre: ese es el puente. Ver [MARKETPLACE.md](MARKETPLACE.md).
+
+## El motor de Windows
+
+Todo el código `unsafe` vive en `crates/platform-windows`, el equivalente de
+`crates/platform` en Mac. La app (`crates/app-windows`) es Rust seguro.
+
+| Etapa | Mac | Windows |
+|---|---|---|
+| Captura de pantalla y ventanas | ScreenCaptureKit | Windows.Graphics.Capture (texturas D3D11, sin pasar por la CPU) |
+| Cámaras | AVFoundation | Media Foundation (Source Reader) |
+| Composición | Metal | Direct3D 11 (`compositor.rs`: capas con recorte, opacidad, giro; HLSL) |
+| Conversión a NV12 | Metal | D3D11 Video Processor (en la GPU) |
+| Codificación H.264 | VideoToolbox | Media Foundation Transform por hardware (NVENC, AMF, QuickSync); software si no hay GPU compatible |
+| Audio | Core Audio | WASAPI (micrófono y *loopback* del sistema) → mezcla a 48 kHz → AAC (Media Foundation) |
+| Prioridad en tiempo real | QoS de Darwin | MMCSS («Games», «Pro Audio») y prioridades de hilo |
+
+El flujo: cada fuente deja su último frame en una textura; a la cadencia del
+proyecto el compositor pinta el lienzo, el Video Processor lo convierte a NV12
+y el codificador lo entrega en Annex B. `core::h264` lo pasa a AVCC, extrae
+SPS/PPS para la cabecera `avcC`, y el paquete FLV resultante va al repartidor y
+al grabador del núcleo, exactamente igual que en Mac.
+
+## Qué funciona ya
+
+- La ventana con el mismo orden que en Mac: preview arriba y el dock
+  Escenas | Fuentes | Mezclador de audio | Destinos | Controles.
+- Escenas (crear, borrar, cambiar con Ctrl+1…9).
+- Fuentes: pantallas, ventanas, cámaras, imágenes (PNG, JPEG, WebP, GIF) y color;
+  visibilidad, orden y borrado.
+- Mezclador: micrófono y sonido del sistema con volumen, silencio y vúmetro.
+- Destinos RTMP/RTMPS (Twitch, YouTube, Kick, TikTok, Instagram, X o un servidor
+  propio) con clave pegada a mano; emisión a varios a la vez con reconexión.
+- Grabación MP4 (H.264 + AAC) mientras se emite o por separado.
+- Ajustes de resolución, FPS, bitrates y carpeta de grabaciones.
+- Preview del lienzo (10 fps) y estadísticas: codificador, GPU, fps, kbps,
+  frames perdidos.
+
+## Qué falta (en orden previsto)
+
+1. **Fuente de navegador (WebView2)**: overlays, alertas y el marketplace dentro de la app.
+2. **Texto, cuenta atrás, chat y alertas de Twitch**: hoy se muestran como «Pronto en Windows».
+3. **Inicio de sesión con Twitch y YouTube** desde la app (el núcleo ya lo trae; falta el flujo de ventana).
+4. **Vídeos como fuente** (Media Foundation Source Reader, igual que las cámaras).
+5. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
+6. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.
+7. Instalador (MSIX o Inno Setup) y firma.
+
+## Compilar y probar
+
+En Windows 10 1903 o posterior con Rust estable (`rustup`) y las *Build Tools*
+de Visual Studio (enlazador MSVC):
+
+```powershell
+git clone https://github.com/alejox/super-stream
+cd super-stream
+cargo run --release -p superstream-windows
+```
+
+El registro queda en `%APPDATA%\Super Stream\superstream.log` junto a la
+configuración. La Action `.github/workflows/windows.yml` compila cada cambio y
+deja `SuperStream-windows-x64.zip` como artefacto; cada release de Mac añade
+también `SuperStream-X.Y.Z-windows-x64.zip`.
+
+Desde Linux o macOS se puede comprobar que todo compila para Windows sin
+tenerlo (`rustup target add x86_64-pc-windows-msvc`):
+
+```sh
+cargo check -p superstream-windows --target x86_64-pc-windows-msvc
+```
+
+## Estructura
+
+```
+crates/core/              núcleo portable (config, flv, rtmp, output, recorder, h264, twitch, youtube, i18n)
+crates/platform/          macOS: toda la FFI (Metal, VideoToolbox, ScreenCaptureKit…)
+crates/platform-windows/  Windows: toda la FFI (D3D11, WGC, Media Foundation, WASAPI)
+crates/app-windows/       app de Windows (motor + interfaz GPUI)
+src/                      app de macOS (motor + interfaz GPUI)
+```

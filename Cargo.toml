@@ -38,7 +38,7 @@ tempfile = "3.27.0"
 webpki-roots = "1.0.12"
 
 [workspace]
-members = ["crates/core", "crates/platform", "crates/platform-windows"]
+members = ["crates/app-windows", "crates/core", "crates/platform", "crates/platform-windows"]
 exclude = ["vendor"]
 
 # GPUI con un único cambio de rendimiento (ver vendor/gpui-pre/MIDULIVE.md):
