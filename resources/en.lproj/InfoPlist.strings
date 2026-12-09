@@ -1,0 +1,5 @@
+/* macOS permission prompts, in English. */
+"NSCameraUsageDescription" = "Super Stream uses the camera as a video source for your streams and recordings.";
+"NSMicrophoneUsageDescription" = "Super Stream uses the microphone as an audio source for your streams and recordings.";
+"NSScreenCaptureUsageDescription" = "Super Stream captures the screens and windows you add as sources.";
+"NSAudioCaptureUsageDescription" = "Super Stream captures system audio to include it in your streams.";

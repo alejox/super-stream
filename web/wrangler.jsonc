@@ -1,0 +1,13 @@
+// Alternativa a GitHub Pages: un Worker de Cloudflare sólo con estáticos.
+// Se publica con `npx wrangler deploy` desde esta carpeta. Pon aquí tu dominio
+// en "routes" si tienes uno; sin rutas, Cloudflare le da una URL workers.dev.
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "super-stream",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": ".",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none"
+  }
+}

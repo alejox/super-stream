@@ -1,0 +1,5 @@
+/* Textos de los permisos de macOS, en español. */
+"NSCameraUsageDescription" = "Super Stream usa la cámara como fuente de vídeo para tus directos y grabaciones.";
+"NSMicrophoneUsageDescription" = "Super Stream usa el micrófono como fuente de audio para tus directos y grabaciones.";
+"NSScreenCaptureUsageDescription" = "Super Stream captura la pantalla y las ventanas que añadas como fuente.";
+"NSAudioCaptureUsageDescription" = "Super Stream captura el audio del sistema para incluirlo en tus directos.";
