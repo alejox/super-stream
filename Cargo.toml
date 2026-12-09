@@ -28,6 +28,7 @@ objc2-foundation = "0.3"
 objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
 parking_lot = "0.13.0"
 platform = { package = "superstream-platform", path = "crates/platform" }
+superstream-core = { path = "crates/core" }
 rustix = { version = "1", features = ["event", "fs"] }
 rustls = "0.23"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -37,7 +38,7 @@ tempfile = "3.27.0"
 webpki-roots = "1.0.12"
 
 [workspace]
-members = ["crates/platform"]
+members = ["crates/core", "crates/platform"]
 exclude = ["vendor"]
 
 # GPUI con un único cambio de rendimiento (ver vendor/gpui-pre/MIDULIVE.md):
@@ -65,5 +66,6 @@ codegen-units = 1
 strip = true
 
 [dev-dependencies]
+superstream-core = { path = "crates/core", features = ["test-support"] }
 # test-support directo sobre GPUI (la feature equivalente de gpui-kit arrastra un backend incompatible).
 gpui-pre = { version = "=0.3.12", features = ["test-support"] }

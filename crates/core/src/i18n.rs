@@ -9,6 +9,7 @@
 //! todos los textos salen ya en el nuevo. Los registros (log) no se traducen.
 
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Idioma elegido en Ajustes.
@@ -75,14 +76,26 @@ macro_rules! trf {
     };
 }
 
+/// Idiomas preferidos del sistema, del más al menos preferido (códigos BCP 47
+/// como `es-ES` o `en`). Los fija cada app al arrancar con [`set_system_languages`];
+/// hasta entonces se miran `LC_ALL`, `LC_MESSAGES` y `LANG`.
+static SYSTEM_LANGUAGES: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Guarda los idiomas preferidos del sistema (sólo la primera vez cuenta).
+pub fn set_system_languages(codes: impl IntoIterator<Item = String>) {
+    let _ = SYSTEM_LANGUAGES.set(codes.into_iter().collect());
+}
+
 /// Primer idioma preferido del sistema entre español e inglés. Si no hay
 /// ninguno de los dos, inglés.
 fn system_prefers_english() -> bool {
-    objc2::rc::autoreleasepool(|_| {
-        let languages = objc2_foundation::NSLocale::preferredLanguages();
-        let codes: Vec<String> = languages.iter().map(|l| l.to_string()).collect();
-        prefers_english(codes.iter().map(String::as_str))
-    })
+    match SYSTEM_LANGUAGES.get() {
+        Some(codes) => prefers_english(codes.iter().map(String::as_str)),
+        None => {
+            let env = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().filter_map(|k| std::env::var(k).ok()).find(|v| !v.is_empty());
+            prefers_english(env.as_deref().map(|v| v.split('.').next().unwrap_or(v)))
+        }
+    }
 }
 
 fn prefers_english<'a>(codes: impl IntoIterator<Item = &'a str>) -> bool {

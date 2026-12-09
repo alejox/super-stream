@@ -7,8 +7,6 @@ use anyhow::{Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender};
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
-use std::os::fd::AsFd;
-use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -83,11 +81,36 @@ pub enum ChatEvent {
     Expired,
 }
 
+/// Un extremo del despertador: un par de sockets locales con el que el hilo del
+/// chat espera a la vez al servidor y a los envíos. Sólo en Unix; en Windows no
+/// hay despertador y el hilo sondea cada `POLL`.
+#[cfg(unix)]
+type WakePipe = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type WakePipe = std::net::TcpStream;
+
+#[cfg(unix)]
+fn wake_pair() -> Option<(WakePipe, WakePipe)> {
+    WakePipe::pair()
+        .and_then(|(a, b)| {
+            a.set_nonblocking(true)?;
+            b.set_nonblocking(true)?;
+            Ok((a, b))
+        })
+        .map_err(|e| log::warn!("Chat de Twitch: sin despertador ({e})"))
+        .ok()
+}
+
+#[cfg(not(unix))]
+fn wake_pair() -> Option<(WakePipe, WakePipe)> {
+    None
+}
+
 /// Conexión activa. Al soltarla se cierra.
 pub struct ChatHandle {
     outgoing: Sender<String>,
     stop: Arc<AtomicBool>,
-    waker: Option<UnixStream>,
+    waker: Option<WakePipe>,
 }
 
 impl ChatHandle {
@@ -113,9 +136,10 @@ impl Drop for ChatHandle {
 }
 
 /// Extremo del hilo del chat: se vuelve legible con cada `ChatHandle::wake`.
-struct Waker(Option<UnixStream>);
+struct Waker(Option<WakePipe>);
 
 impl Waker {
+    #[cfg(unix)]
     fn drain(&self) {
         let mut buf = [0u8; 64];
         while let Some(mut stream) = self.0.as_ref()
@@ -128,15 +152,7 @@ pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender
     let (outgoing, rx) = crossbeam_channel::bounded(32);
     let stop = Arc::new(AtomicBool::new(false));
     // Sin el par de sockets, el hilo se despierta cada `POLL` (como antes).
-    let pair = UnixStream::pair()
-        .and_then(|(a, b)| {
-            a.set_nonblocking(true)?;
-            b.set_nonblocking(true)?;
-            Ok((a, b))
-        })
-        .map_err(|e| log::warn!("Chat de Twitch: sin despertador ({e})"))
-        .ok();
-    let (waker, wake_rx) = match pair {
+    let (waker, wake_rx) = match wake_pair() {
         Some((a, b)) => (Some(a), Waker(Some(b))),
         None => (None, Waker(None)),
     };
@@ -313,7 +329,8 @@ fn session(
 
 /// Espera a que `sock` tenga datos (o se cierre), a que se despierte el hilo o
 /// a que pase `timeout`. `true` sólo si hay algo que leer del socket.
-fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Duration) -> bool {
+#[cfg(unix)]
+fn socket_ready(sock: &impl std::os::fd::AsFd, wake: &WakePipe, waker: &Waker, timeout: Duration) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let mut fds = [PollFd::new(sock, PollFlags::IN), PollFd::new(wake, PollFlags::IN)];
     // Se redondea hacia arriba al milisegundo (como antes): nunca antes de tiempo.
@@ -325,6 +342,13 @@ fn socket_ready(sock: &impl AsFd, wake: &UnixStream, waker: &Waker, timeout: Dur
         waker.drain();
     }
     ready > 0 && !sock_events.is_empty()
+}
+
+/// Sin despertador (Windows) nunca se llega aquí: `waker.0` es `None` y la
+/// lectura con plazo hace de sondeo.
+#[cfg(not(unix))]
+fn socket_ready(_sock: &std::net::TcpStream, _wake: &WakePipe, _waker: &Waker, _timeout: Duration) -> bool {
+    true
 }
 
 /// Texto a enviar: una sola línea de hasta 500 caracteres; `/me` se convierte en ACTION.
@@ -541,10 +565,11 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn idle_connection_sleeps_until_data_or_wake() {
-        let (mut server, sock) = UnixStream::pair().unwrap();
-        let (wake_tx, wake_rx) = UnixStream::pair().unwrap();
+        let (mut server, sock) = WakePipe::pair().unwrap();
+        let (wake_tx, wake_rx) = WakePipe::pair().unwrap();
         wake_tx.set_nonblocking(true).unwrap();
         wake_rx.set_nonblocking(true).unwrap();
         let (outgoing, _rx) = crossbeam_channel::bounded(2);

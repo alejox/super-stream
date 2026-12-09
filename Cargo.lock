@@ -6749,7 +6749,30 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "superstream-core",
  "superstream-platform",
+ "tempfile",
+ "webpki-roots",
+]
+
+[[package]]
+name = "superstream-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "bytes",
+ "chrono",
+ "crossbeam-channel",
+ "dirs 7.0.0",
+ "getrandom 0.3.4",
+ "log",
+ "parking_lot 0.13.0",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "webpki-roots",
 ]

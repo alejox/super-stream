@@ -7,15 +7,26 @@
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
 
+/// El núcleo portable (`crates/core`) se ve desde aquí con sus rutas de siempre;
+/// `trf!` llega por `macro_use`.
 #[macro_use]
-mod i18n;
-mod config;
+extern crate superstream_core;
+mod i18n {
+    pub use superstream_core::i18n::*;
+}
+mod config {
+    pub use superstream_core::config::*;
+}
+mod twitch {
+    pub use superstream_core::twitch::*;
+}
+mod youtube {
+    pub use superstream_core::youtube::*;
+}
 mod engine;
 mod logging;
 mod obs_import;
 mod selftest;
-mod twitch;
-mod youtube;
 mod ui;
 
 fn main() {
@@ -56,6 +67,11 @@ fn main() {
         objc2_core_foundation::CFRunLoop::run();
         return;
     }
+    // El idioma del sistema lo da AppKit; el núcleo compartido no sabe de macOS.
+    objc2::rc::autoreleasepool(|_| {
+        let languages = objc2_foundation::NSLocale::preferredLanguages();
+        superstream_core::i18n::set_system_languages(languages.iter().map(|l| l.to_string()));
+    });
     ui::run();
 }
 

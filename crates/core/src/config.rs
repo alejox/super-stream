@@ -1757,10 +1757,10 @@ impl Default for Config {
 
 /// Perfil de las pruebas (en vez de `SUPERSTREAM_CONFIG_DIR`: cambiar el entorno
 /// con otros hilos en marcha no es seguro).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static TEST_DIR: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Perfil de la prueba que corre en este hilo: las pruebas en paralelo no
     /// se pisan el archivo (el planificador de GPUI de los tests ejecuta las
@@ -1770,7 +1770,7 @@ thread_local! {
 
 /// Las pruebas guardan la configuración en `dir` (en una carpeta propia de su
 /// hilo), nunca en el perfil real.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn use_test_dir(dir: PathBuf) {
     let thread = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
     THREAD_TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.join(thread)));
@@ -1779,11 +1779,11 @@ pub fn use_test_dir(dir: PathBuf) {
 
 impl Config {
     pub fn path() -> PathBuf {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(dir) = THREAD_TEST_DIR.with(|d| d.borrow().clone()) {
             return dir.join("config.json");
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(dir) = TEST_DIR.read().unwrap_or_else(|e| e.into_inner()).clone() {
             return dir.join("config.json");
         }
@@ -1952,7 +1952,6 @@ impl Config {
     /// Guarda sólo si ningún estado posterior (`seq` mayor) se ha guardado ya en la misma ruta.
     pub fn save_seq(&self, seq: u64) -> std::io::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         // Un guardado de fondo y el de salir pueden coincidir: con el mismo
         // temporal, uno truncaría el que el otro está a punto de renombrar, o un
         // clon antiguo en segundo plano pisaría uno más reciente.
@@ -1968,13 +1967,18 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // El archivo lleva claves de emisión: sólo lo lee el usuario. En Windows
+        // el perfil ya es privado por defecto (ACL de %APPDATA%).
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
         file.write_all(&data)?;
         file.sync_all()?;
         std::fs::rename(&tmp, &path)?;

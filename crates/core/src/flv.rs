@@ -296,7 +296,7 @@ fn fourcc(hevc: bool) -> &'static [u8; 4] {
 }
 
 /// Frame de vídeo. `nalus` va en formato AVCC/HVCC (prefijos de longitud de 4 bytes).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn video_frame(nalus: &[u8], keyframe: bool, ts_ms: u32, cts_ms: i32, hevc: bool) -> MediaPacket {
     video_frame_track(nalus.len(), keyframe, ts_ms, cts_ms, hevc, 0, |dst| {
         dst.extend_from_slice(nalus);
@@ -394,7 +394,7 @@ pub fn header_at_rate(pkt: MediaPacket, rate: u32) -> MediaPacket {
     MediaPacket { data, ..pkt }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn audio_frame(aac: &[u8], ts_ms: u32) -> MediaPacket {
     audio_frame_track(aac, ts_ms, 0)
 }

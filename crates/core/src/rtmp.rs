@@ -1,6 +1,6 @@
 //! Cliente RTMP/RTMPS mínimo, sólo publicación. Sin dependencias de ffmpeg.
 
-use super::flv::{Amf, MediaPacket, PacketKind, amf_decode_all};
+use crate::flv::{Amf, MediaPacket, PacketKind, amf_decode_all};
 use crate::i18n::tr;
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
@@ -309,7 +309,7 @@ fn continuation_header(out: &mut Vec<u8>, csid: u8, timestamp: u32) {
 
 /// Serializa un mensaje RTMP en chunks (siempre cabecera tipo 0). El cliente
 /// envía con `Outgoing`, que produce los mismos bytes sin copiar el payload.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn write_chunks(
     out: &mut Vec<u8>,
     csid: u8,
@@ -878,7 +878,7 @@ mod tests {
     #[test]
     fn close_delivers_queued_media_before_unpublishing() {
         let (mut client, mut peer) = loopback_client();
-        let frame = super::super::flv::audio_frame(&[1, 2, 3], 123);
+        let frame = crate::flv::audio_frame(&[1, 2, 3], 123);
         client.queue_media(&frame);
         let close = std::thread::spawn(move || client.close());
         // Aún puede llegar tráfico del servidor mientras recibe nuestro FIN.
