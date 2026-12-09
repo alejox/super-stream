@@ -54,6 +54,18 @@ jobs:
           SUPERSTREAM_YOUTUBE_CLIENT_SECRET: ${{ secrets.SUPERSTREAM_YOUTUBE_CLIENT_SECRET }}
         run: ./scripts/package.sh
 
+      # El zip queda como artefacto aunque publicar falle (p. ej. sin permiso de escritura del token).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SuperStream-${{ steps.version.outputs.version }}-macos-arm64
+          path: |
+            dist/SuperStream-*-macos-arm64.zip
+            dist/SuperStream-*-macos-arm64.zip.sha256
+            dist/release-notes.md
+          if-no-files-found: error
+
+      # Necesita que el token pueda escribir: Settings → Actions → General →
+      # Workflow permissions → «Read and write permissions».
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
