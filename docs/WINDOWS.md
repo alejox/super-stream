@@ -13,7 +13,7 @@ sistema. Este documento explica cómo está hecha, qué funciona ya y qué falta
 | Empaquetado FLV / Enhanced RTMP | `crates/core/src/flv.rs`, `rtmp.rs` | ✓ | ✓ |
 | Reparto a N destinos con reconexión | `crates/core/src/output.rs` | ✓ | ✓ |
 | Grabación MP4 a prueba de cierres | `crates/core/src/recorder.rs` | ✓ | ✓ |
-| Twitch (chat, EventSub, Enhanced Broadcasting) y YouTube | `crates/core/src/twitch`, `youtube` | ✓ | ✓ (inicio de sesión con un clic y chat; alertas y bot, después) |
+| Twitch (chat, EventSub, Enhanced Broadcasting) y YouTube | `crates/core/src/twitch`, `youtube` | ✓ | ✓ (inicio de sesión con un clic, chat y bot; alertas, después) |
 | Idioma (español / inglés) | `crates/core/src/i18n.rs` | ✓ | ✓ |
 | Interfaz (GPUI) y tema «Super Stream» | `src/ui` (Mac) y `crates/app-windows/src/ui` | ✓ | ✓ |
 | Marketplace de overlays | `web/marketplace/catalog.json` | ✓ | ✓ (la web; en la app cuando haya fuente de navegador) |
@@ -69,6 +69,10 @@ al grabador del núcleo, exactamente igual que en Mac.
   plataforma o a las dos, `/me`, mensajes borrados por moderación, Super Chats,
   suscripciones y raids, espectadores de YouTube y la hora (menú «⋯»). Se
   oculta y se muestra con «Chat» en la barra de título.
+- Bot del chat (botón «Bot» en la cabecera del chat), igual que en Mac:
+  comandos con espera y sólo para mods, mensajes automáticos cada cierto
+  tiempo y respuestas a seguidores, suscripciones, regalos, raids, bits y
+  Super Chats. Escribe con tu cuenta en Twitch y, si se activa, en YouTube.
 - Grabación MP4 (H.264 + AAC) mientras se emite o por separado.
 - Ajustes de resolución, FPS, bitrates y carpeta de grabaciones.
 - Preview del lienzo (10 fps) y estadísticas: codificador, GPU, fps, kbps,
@@ -78,7 +82,7 @@ al grabador del núcleo, exactamente igual que en Mac.
 
 1. **Fuente de navegador (WebView2)**: overlays, alertas y el marketplace dentro de la app.
 2. **Texto, cuenta atrás, chat y alertas de Twitch**: hoy se muestran como «Pronto en Windows».
-3. **Bot del chat**, comandos de moderación (`/ban`, `/timeout`…) y emotes con imagen.
+3. **Comandos de moderación** (`/ban`, `/timeout`…) y emotes con imagen en el chat.
 4. **Vídeos como fuente** (Media Foundation Source Reader, igual que las cámaras).
 5. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
 6. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.

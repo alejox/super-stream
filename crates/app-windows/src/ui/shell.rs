@@ -3,6 +3,7 @@
 //! Destinos | Controles.
 
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, ToggleRecord, ToggleStream};
+use super::bot::{BotEdited, BotEditor};
 use super::chat::{Chat, ChatNotice};
 use super::{format_bytes, format_clock, icon, palette};
 use crate::config::{Config, Destination, Platform, Scene, SourceKind};
@@ -63,6 +64,8 @@ pub struct Shell {
     selected_source: Option<u64>,
     accounts: accounts::Accounts,
     chat: Entity<Chat>,
+    /// La ventana del bot abierta y su aviso de cambios.
+    bot_editor: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -80,8 +83,8 @@ impl Shell {
             this.config.audio.system_volume = slider.read(cx).value().start().clamp(0., 1.);
             this.audio_changed(cx);
         }));
-        let chat = cx.new(|cx| Chat::new(config.ui.chat_times, window, cx));
-        subscriptions.push(cx.subscribe(&chat, |this: &mut Self, _, notice: &ChatNotice, cx| {
+        let chat = cx.new(|cx| Chat::new(config.ui.chat_times, config.bot.clone(), window, cx));
+        subscriptions.push(cx.subscribe_in(&chat, window, |this: &mut Self, _, notice: &ChatNotice, window, cx| {
             match notice {
                 ChatNotice::Expired(Platform::Twitch) => this.accounts.twitch.expired = true,
                 ChatNotice::Expired(Platform::YouTube) => this.accounts.youtube.expired = true,
@@ -90,6 +93,7 @@ impl Shell {
                     this.config.ui.chat_times = *on;
                     this.save();
                 }
+                ChatNotice::OpenBot => this.open_bot(window, cx),
             }
             cx.notify();
         }));
@@ -116,6 +120,7 @@ impl Shell {
             selected_source: None,
             accounts: accounts::Accounts::default(),
             chat,
+            bot_editor: None,
             _subscriptions: subscriptions,
         };
         this.resume_accounts(cx);
@@ -123,7 +128,12 @@ impl Shell {
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
+        let was_live = self.stats.streaming;
         self.stats = self.engine.stats();
+        if self.stats.streaming != was_live {
+            let live = self.stats.streaming;
+            self.chat.update(cx, |chat, _| chat.set_live(live));
+        }
         if let Some((seq, width, height, bgra)) = self.engine.preview_since(self.preview_seq) {
             self.preview_seq = seq;
             // `RenderImage` guarda BGRA: los bytes del lienzo van tal cual.
@@ -362,6 +372,28 @@ impl Shell {
             self.engine.send(Command::StartRecord(self.config.output.record_dir.clone()));
         }
         cx.notify();
+    }
+
+    // ---------- Bot del chat ----------
+
+    fn open_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = cx.new(|cx| BotEditor::new(self.config.bot.clone(), window, cx));
+        self.bot_editor = Some(cx.subscribe(&editor, |this: &mut Self, editor, _: &BotEdited, cx| {
+            this.config.bot = editor.read(cx).settings.clone();
+            let settings = this.config.bot.clone();
+            this.chat.update(cx, |chat, cx| {
+                chat.set_bot_settings(&settings);
+                cx.notify();
+            });
+            this.save();
+        }));
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title(tr("Bot del chat", "Chat bot"))
+                .w(px(780.))
+                .child(v_flex().max_h(px(560.)).pr_2().overflow_y_scrollbar().child(editor.clone()))
+                .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Hecho", "Done")))))
+        });
     }
 
     // ---------- Ajustes ----------

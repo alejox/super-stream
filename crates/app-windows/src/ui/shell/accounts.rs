@@ -8,7 +8,8 @@
 use super::{Shell, labelled, palette};
 use crate::config::{Platform, TwitchAccount, YouTubeAccount};
 use crate::i18n::tr;
-use anyhow::{anyhow, bail};
+use crate::ui::blocking;
+use anyhow::bail;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
@@ -58,15 +59,6 @@ impl<C> Default for Account<C> {
 pub(super) struct Accounts {
     pub twitch: Account<tw::Client>,
     pub youtube: Account<yt::Client>,
-}
-
-/// Ejecuta `f` en un hilo propio (las llamadas HTTP bloquean) y espera su resultado.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
-    let (tx, rx) = async_channel::bounded(1);
-    std::thread::Builder::new().name("accounts-api".into()).spawn(move || {
-        let _ = tx.send_blocking(f());
-    })?;
-    rx.recv().await.map_err(|_| anyhow!(tr("La petición se interrumpió", "The request was interrupted")))?
 }
 
 fn missing_twitch_id() -> String {
@@ -164,8 +156,9 @@ impl Shell {
             let _ = tx.try_send((access, refresh));
         });
         account.client = Some(client.clone());
-        if let Some(login) = self.config.twitch.as_ref().map(|a| a.login.clone()) {
-            self.chat.update(cx, |chat, cx| chat.connect_twitch(client, login, cx));
+        if let Some(account) = self.config.twitch.as_ref() {
+            let (login, user_id) = (account.login.clone(), account.user_id.clone());
+            self.chat.update(cx, |chat, cx| chat.connect_twitch(client, login, user_id, cx));
         }
         cx.spawn(async move |this, cx| {
             while let Ok((access, refresh)) = rx.recv().await {

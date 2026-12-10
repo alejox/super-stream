@@ -2,10 +2,11 @@
 //!
 //! Las conexiones son las del núcleo (IRC de Twitch y sondeo de YouTube, cada
 //! una en su hilo); aquí se juntan los mensajes, se pintan y se escribe a una
-//! plataforma o a las dos.
+//! plataforma o a las dos. También lleva el bot: oye lo que llega y escribe
+//! lo que decide `superstream_core::bot` con tu cuenta.
 
 use super::{icon, palette};
-use crate::config::Platform;
+use crate::config::{BotSettings, Platform, StreamEvent, StreamEventInfo};
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -16,6 +17,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use superstream_core::bot::{self, Bot, Incoming};
 use superstream_core::twitch::api as tw;
 use superstream_core::twitch::chat::{self as tw_chat, ChatEvent, ChatStatus, NoticeKind};
 use superstream_core::twitch::commands::{self, Command};
@@ -26,6 +29,8 @@ use superstream_core::youtube::chat::{self as yt_chat, Alert};
 const MAX_LINES: usize = 500;
 /// Eventos que se pintan de una vez (los lectores esperan si la interfaz se retrasa).
 const BATCH: usize = 64;
+/// Cada cuánto se miran los seguidores nuevos (Twitch no los anuncia en el chat).
+const FOLLOWS_EVERY: Duration = Duration::from_secs(5);
 
 /// Avisos del chat a la ventana principal.
 #[derive(Clone, Debug)]
@@ -34,6 +39,8 @@ pub enum ChatNotice {
     Expired(Platform),
     /// Se ha cambiado «Mostrar la hora».
     Times(bool),
+    /// Abrir la ventana del bot.
+    OpenBot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,6 +99,9 @@ struct TwitchChat {
     handle: tw_chat::ChatHandle,
     status: ChatStatus,
     login: String,
+    user_id: String,
+    client: Arc<tw::Client>,
+    follows: tw::NewFollowers,
     /// Nombre, color e insignias propias (Twitch no devuelve lo que enviamos).
     me: Option<Me>,
 }
@@ -118,19 +128,33 @@ pub struct Chat {
     to_twitch: bool,
     to_youtube: bool,
     times: bool,
+    bot: Bot,
+    bot_settings: BotSettings,
+    /// Emitiendo: los mensajes automáticos pueden esperar al directo.
+    live: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<ChatNotice> for Chat {}
 
 impl Chat {
-    pub fn new(times: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(times: bool, bot_settings: BotSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Escribe en el chat…", "Write in the chat…")));
         let subscription = cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.send(window, cx);
             }
         });
+        // Los mensajes automáticos del bot, una vez por segundo.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |this, cx| this.bot_tick(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             lines: VecDeque::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
@@ -142,6 +166,9 @@ impl Chat {
             to_twitch: true,
             to_youtube: true,
             times,
+            bot: Bot::default(),
+            bot_settings,
+            live: false,
             _subscriptions: vec![subscription],
         }
     }
@@ -152,12 +179,21 @@ impl Chat {
 
     // ---------- Conexiones ----------
 
-    pub fn connect_twitch(&mut self, client: Arc<tw::Client>, login: String, cx: &mut Context<Self>) {
+    pub fn connect_twitch(&mut self, client: Arc<tw::Client>, login: String, user_id: String, cx: &mut Context<Self>) {
         self.twitch_session += 1;
         let session = self.twitch_session;
         let (tx, rx) = async_channel::bounded(MAX_LINES);
-        let handle = tw_chat::connect(client, login.clone(), tx);
-        self.twitch = Some(TwitchChat { handle, status: ChatStatus::Connecting, login, me: None });
+        let handle = tw_chat::connect(client.clone(), login.clone(), tx);
+        self.twitch = Some(TwitchChat {
+            handle,
+            status: ChatStatus::Connecting,
+            login,
+            user_id,
+            client,
+            follows: tw::NewFollowers::default(),
+            me: None,
+        });
+        self.watch_follows(session, cx);
         cx.spawn(async move |this, cx| {
             while let Ok(first) = rx.recv().await {
                 let mut batch = vec![first];
@@ -216,6 +252,57 @@ impl Chat {
         cx.notify();
     }
 
+    /// Seguidores nuevos para el bot: se pregunta a la API mientras haya que darles las gracias.
+    fn watch_follows(&self, session: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut warned = false;
+            loop {
+                cx.background_executor().timer(FOLLOWS_EVERY).await;
+                let request = this.update(cx, |this, _| {
+                    let twitch = this.twitch.as_ref().filter(|_| this.twitch_session == session)?;
+                    let wanted = this.bot_settings.twitch && this.bot_settings.replies_to(StreamEvent::Follow);
+                    Some(wanted.then(|| (twitch.client.clone(), twitch.user_id.clone())))
+                });
+                let Ok(Some(request)) = request else { break };
+                let Some((client, user_id)) = request else { continue };
+                let followers = match crate::ui::blocking(move || client.recent_followers(&user_id)).await {
+                    Ok(followers) => followers,
+                    Err(e) => {
+                        if !std::mem::replace(&mut warned, true) {
+                            log::warn!("Twitch: no se pudieron leer los seguidores: {e:#}");
+                        }
+                        continue;
+                    }
+                };
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.twitch_session != session {
+                            return false;
+                        }
+                        let Some(twitch) = this.twitch.as_mut() else { return false };
+                        let events: Vec<StreamEventInfo> = twitch
+                            .follows
+                            .update(&followers)
+                            .into_iter()
+                            .map(|f| StreamEventInfo {
+                                event: StreamEvent::Follow,
+                                user: if f.user_name.is_empty() { f.user_login } else { f.user_name },
+                                amount: 1,
+                                message: String::new(),
+                            })
+                            .collect();
+                        this.bot_heard(Platform::Twitch, Vec::new(), events, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Acaba de empezar una emisión: YouTube busca el directo ya.
     pub fn stream_started(&self) {
         if let Some(youtube) = &self.youtube {
@@ -229,6 +316,7 @@ impl Chat {
         }
         let mut lines = Vec::new();
         let mut changed = false;
+        let (mut heard, mut stream_events) = (Vec::new(), Vec::new());
         for event in events {
             match event {
                 ChatEvent::Status(status) => {
@@ -238,7 +326,19 @@ impl Chat {
                     }
                     twitch.status = status;
                 }
-                ChatEvent::Message(message) => lines.push(Body::Message(from_twitch(message))),
+                ChatEvent::Message(message) => {
+                    if message.notice.is_some() {
+                        stream_events.extend(twitch_event(&message));
+                    } else {
+                        heard.push(Incoming {
+                            platform: Platform::Twitch,
+                            user: if message.display_name.is_empty() { message.login.clone() } else { message.display_name.clone() },
+                            text: message.text.clone(),
+                            moderator: message.badges.iter().any(|(set, _)| set == "broadcaster" || set == "moderator"),
+                        });
+                    }
+                    lines.push(Body::Message(from_twitch(message)))
+                }
                 ChatEvent::Notice(text) => lines.push(Body::Notice(text)),
                 ChatEvent::Clear(Some(login)) => changed |= self.delete(Platform::Twitch, |m| m.author == login),
                 ChatEvent::Clear(None) => {
@@ -264,6 +364,7 @@ impl Chat {
             self.scroller.update(cx, |s, cx| s.remeasure(cx));
         }
         self.push(Platform::Twitch, lines, cx);
+        self.bot_heard(Platform::Twitch, heard, stream_events, cx);
         cx.notify();
         self.twitch.is_some()
     }
@@ -274,6 +375,7 @@ impl Chat {
         }
         let mut lines = Vec::new();
         let mut changed = false;
+        let (mut heard, mut stream_events) = (Vec::new(), Vec::new());
         for event in events {
             match event {
                 yt_chat::Event::Status(status) => {
@@ -290,19 +392,34 @@ impl Chat {
                     }
                     youtube.status = status;
                 }
-                yt_chat::Event::Message(message) => lines.push(Body::Message(from_youtube(message))),
+                yt_chat::Event::Message(message) => {
+                    if let Some((alert, amount)) = message.alert {
+                        stream_events.push(youtube_event(alert, &message.name, amount, &message.text));
+                    } else if !message.history {
+                        heard.push(Incoming {
+                            platform: Platform::YouTube,
+                            user: message.name.clone(),
+                            text: message.text.clone(),
+                            moderator: message.owner || message.moderator,
+                        });
+                    }
+                    lines.push(Body::Message(from_youtube(message)))
+                }
                 yt_chat::Event::Notice(text) => lines.push(Body::Notice(text)),
-                yt_chat::Event::Membership { alert, notice, .. } => lines.push(Body::Message(Message {
-                    id: String::new(),
-                    author: String::new(),
-                    name: String::new(),
-                    color: palette::accent(),
-                    text: String::new(),
-                    action: false,
-                    roles: Vec::new(),
-                    label: Some((notice, alert_color(alert))),
-                    paid: None,
-                })),
+                yt_chat::Event::Membership { alert, name, count, notice } => {
+                    stream_events.push(youtube_event(alert, &name, count, ""));
+                    lines.push(Body::Message(Message {
+                        id: String::new(),
+                        author: String::new(),
+                        name: String::new(),
+                        color: palette::accent(),
+                        text: String::new(),
+                        action: false,
+                        roles: Vec::new(),
+                        label: Some((notice, alert_color(alert))),
+                        paid: None,
+                    }))
+                }
                 yt_chat::Event::Banned(channel) => changed |= self.delete(Platform::YouTube, |m| m.author == channel),
                 yt_chat::Event::SendFailed(e) => lines.push(Body::Error(format!("YouTube: {e}"))),
                 yt_chat::Event::Viewers(viewers) => {
@@ -323,6 +440,7 @@ impl Chat {
             self.scroller.update(cx, |s, cx| s.remeasure(cx));
         }
         self.push(Platform::YouTube, lines, cx);
+        self.bot_heard(Platform::YouTube, heard, stream_events, cx);
         cx.notify();
         self.youtube.is_some()
     }
@@ -419,36 +537,112 @@ impl Chat {
         } else {
             (text.clone(), false)
         };
-        let mut lines = Vec::new();
-        if to_twitch && let Some(twitch) = &self.twitch {
-            if twitch.handle.send(if action { format!("/me {message}") } else { message.clone() }) {
-                // Twitch no devuelve lo que enviamos: se pinta aquí.
-                let (name, color, badges) = twitch.me.clone().unwrap_or_else(|| (twitch.login.clone(), None, vec![("broadcaster".into(), "1".into())]));
-                lines.push(Body::Message(Message {
-                    id: String::new(),
-                    author: twitch.login.clone(),
-                    color: name_color(&name, color),
-                    name,
-                    text: message.clone(),
-                    action,
-                    roles: twitch_roles(&badges),
-                    label: None,
-                    paid: None,
-                }));
-            } else {
-                lines.push(Body::Error(tr("Twitch: no se pudo enviar el mensaje", "Twitch: couldn't send the message").into()));
-            }
+        if to_twitch && self.write_twitch(&message, action, cx) && !action {
+            // Tus propios comandos («!discord») también los contesta el bot.
+            let user = self.twitch.as_ref().map(|t| t.me.as_ref().map_or(t.login.clone(), |me| me.0.clone())).unwrap_or_default();
+            let heard = Incoming { platform: Platform::Twitch, user, text: message.clone(), moderator: true };
+            self.bot_heard(Platform::Twitch, vec![heard], Vec::new(), cx);
         }
-        self.push(Platform::Twitch, lines, cx);
-        // YouTube lo devuelve en el siguiente sondeo y se pinta entonces.
-        if to_youtube
-            && let Some(youtube) = &self.youtube
-            && !youtube.handle.send(message)
-        {
-            self.push(Platform::YouTube, vec![Body::Error(tr("YouTube: no se pudo enviar el mensaje", "YouTube: couldn't send the message").into())], cx);
+        // YouTube lo devuelve en el siguiente sondeo y se pinta (y lo oye el bot) entonces.
+        if to_youtube {
+            self.write_youtube(message, cx);
         }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        cx.notify();
+    }
+
+    /// Escribe en Twitch con tu cuenta y lo pinta (Twitch no devuelve lo que enviamos).
+    fn write_twitch(&mut self, text: &str, action: bool, cx: &mut Context<Self>) -> bool {
+        let Some(twitch) = &self.twitch else { return false };
+        let line = if twitch.handle.send(if action { format!("/me {text}") } else { text.to_string() }) {
+            let (name, color, badges) = twitch.me.clone().unwrap_or_else(|| (twitch.login.clone(), None, vec![("broadcaster".into(), "1".into())]));
+            Body::Message(Message {
+                id: String::new(),
+                author: twitch.login.clone(),
+                color: name_color(&name, color),
+                name,
+                text: text.to_string(),
+                action,
+                roles: twitch_roles(&badges),
+                label: None,
+                paid: None,
+            })
+        } else {
+            Body::Error(tr("Twitch: no se pudo enviar el mensaje", "Twitch: couldn't send the message").into())
+        };
+        let sent = matches!(line, Body::Message(_));
+        self.push(Platform::Twitch, vec![line], cx);
+        sent
+    }
+
+    fn write_youtube(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        let Some(youtube) = &self.youtube else { return false };
+        if youtube.handle.send(text) {
+            return true;
+        }
+        self.push(Platform::YouTube, vec![Body::Error(tr("YouTube: no se pudo enviar el mensaje", "YouTube: couldn't send the message").into())], cx);
+        false
+    }
+
+    // ---------- Bot ----------
+
+    pub fn set_bot_settings(&mut self, settings: &BotSettings) {
+        self.bot_settings = settings.clone();
+    }
+
+    pub fn set_live(&mut self, live: bool) {
+        self.live = live;
+    }
+
+    /// Lo que ha llegado al chat de tu canal y los eventos del directo de `platform`.
+    fn bot_heard(&mut self, platform: Platform, messages: Vec<Incoming>, events: Vec<StreamEventInfo>, cx: &mut Context<Self>) {
+        if !self.bot_settings.enabled {
+            return;
+        }
+        let now = Instant::now();
+        for message in &messages {
+            if let Some(reply) = self.bot.message(&self.bot_settings, message, now) {
+                self.bot_send(message.platform, reply, now, cx);
+            }
+        }
+        for event in &events {
+            if let Some(reply) = self.bot.event(&self.bot_settings, platform, event, now) {
+                self.bot_send(platform, reply, now, cx);
+            }
+        }
+    }
+
+    /// Cada segundo: los mensajes automáticos, en los chats en los que se puede escribir.
+    fn bot_tick(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let Some(text) = self.bot.timers(&self.bot_settings, self.live, now) else { return };
+        let targets: Vec<Platform> = [(Platform::Twitch, self.twitch_ready()), (Platform::YouTube, self.youtube_ready())]
+            .into_iter()
+            .filter(|(platform, open)| *open && bot::answers_on(&self.bot_settings, *platform))
+            .map(|(platform, _)| platform)
+            .collect();
+        for platform in targets {
+            let text: String = text.chars().take(bot::limit(platform)).collect();
+            self.bot_send(platform, text, now, cx);
+        }
+    }
+
+    fn bot_send(&mut self, platform: Platform, text: String, now: Instant, cx: &mut Context<Self>) {
+        let ready = match platform {
+            Platform::Twitch => self.twitch_ready(),
+            Platform::YouTube => self.youtube_ready(),
+            _ => false,
+        };
+        if !ready {
+            log::info!("Bot: el chat de {platform:?} no está abierto");
+            return;
+        }
+        self.bot.sent(platform, &text, now);
+        match platform {
+            Platform::Twitch => _ = self.write_twitch(&text, false, cx),
+            _ => _ = self.write_youtube(text, cx),
+        }
         cx.notify();
     }
 
@@ -507,6 +701,14 @@ impl Chat {
                 w2.update(cx, |this, cx| this.clear(cx)).ok();
             }))
         });
+        let bot_on = self.bot_settings.enabled;
+        let bot = Button::new("chat-bot")
+            .ghost()
+            .xsmall()
+            .label(if bot_on { "Bot ●" } else { "Bot" })
+            .when(bot_on, |b| b.text_color(palette::ok()))
+            .tooltip(tr("Bot del chat: comandos, mensajes automáticos y gracias", "Chat bot: commands, timed messages and thanks"))
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatNotice::OpenBot)));
         h_flex()
             .flex_none()
             .h(px(28.))
@@ -519,6 +721,7 @@ impl Chat {
             .children(twitch)
             .children(youtube)
             .child(div().flex_1())
+            .child(bot)
             .child(menu)
     }
 
@@ -707,6 +910,30 @@ fn from_twitch(message: tw_chat::ChatMessage) -> Message {
         label,
         paid: None,
     }
+}
+
+/// Qué evento del directo es un aviso de Twitch, si alguno.
+fn twitch_event(message: &tw_chat::ChatMessage) -> Option<StreamEventInfo> {
+    let event = match message.notice.as_ref()?.0 {
+        NoticeKind::Subscription { renewal: false } => StreamEvent::Subscription,
+        NoticeKind::Subscription { renewal: true } => StreamEvent::Resubscription,
+        NoticeKind::Gift { bundled: false } => StreamEvent::Gift,
+        NoticeKind::Raid => StreamEvent::Raid,
+        NoticeKind::Cheer => StreamEvent::Bits,
+        _ => return None,
+    };
+    let user = if message.display_name.is_empty() { message.login.clone() } else { message.display_name.clone() };
+    Some(StreamEventInfo { event, user, amount: message.amount, message: message.text.trim().to_string() })
+}
+
+fn youtube_event(alert: Alert, name: &str, amount: u32, text: &str) -> StreamEventInfo {
+    let event = match alert {
+        Alert::SuperChat => StreamEvent::SuperChat,
+        Alert::NewMember => StreamEvent::Subscription,
+        Alert::Milestone => StreamEvent::Resubscription,
+        Alert::GiftedMemberships => StreamEvent::Gift,
+    };
+    StreamEventInfo { event, user: name.to_string(), amount, message: text.trim().to_string() }
 }
 
 fn twitch_roles(badges: &[(String, String)]) -> Vec<Role> {

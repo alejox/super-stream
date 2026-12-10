@@ -2,6 +2,7 @@
 //! (preview arriba; abajo el dock con Escenas | Fuentes | Mezclador de audio |
 //! Destinos | Controles) con el tema «Super Stream».
 
+mod bot;
 mod chat;
 mod shell;
 
@@ -41,6 +42,15 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         gpui_kit::assets::Assets.list(path)
     }
+}
+
+/// Ejecuta `f` en un hilo propio (las llamadas HTTP bloquean) y espera su resultado.
+pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::Builder::new().name("api".into()).spawn(move || {
+        let _ = tx.send_blocking(f());
+    })?;
+    rx.recv().await.map_err(|_| anyhow::anyhow!(crate::i18n::tr("La petición se interrumpió", "The request was interrupted")))?
 }
 
 pub fn icon(name: &'static str) -> gpui_kit::component::Icon {
