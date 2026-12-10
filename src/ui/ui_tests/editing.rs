@@ -247,6 +247,66 @@ fn web_panels_dock_close_reopen_and_restore(cx: &mut TestAppContext) {
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
+/// Un panel sale a su propia ventana (pegada a la principal) y vuelve; se
+/// recuerda al volver a abrir y «Restablecer paneles» lo devuelve a su sitio.
+#[gpui_kit::test]
+fn panels_move_to_their_own_window_and_back(cx: &mut TestAppContext) {
+    use super::super::panels::PanelKind;
+    let (handle, shell) = super::open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let toggle = |cx: &mut TestAppContext, kind: PanelKind| {
+        cx.update_window(handle, |_, window, cx| shell.update(cx, |s, cx| s.toggle_float_panel(kind, window, cx))).unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    };
+    toggle(cx, PanelKind::Mixer);
+    let float = shell.read_with(cx, |s, cx| {
+        assert_eq!(s.panel_group(PanelKind::Mixer, cx), None, "fuera del dock");
+        s.float_window(PanelKind::Mixer, cx)
+    });
+    let float = float.expect("en su ventana");
+    cx.update_window(float, |_, window, cx| frame(window, cx)).expect("la ventana se pinta");
+    let config = main.read_with(cx, |m, _| m.config.clone());
+    let saved = config.ui.floating_panels.iter().find(|f| f.panel == "mixer").expect("se recuerda");
+    assert!(saved.attached, "se abre pegada a la principal");
+
+    // Al volver a abrir: el mezclador, otra vez en su ventana y no en el dock.
+    let (again_handle, again) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx)))
+        })
+        .expect("open window");
+    cx.run_until_parked();
+    cx.update_window(again_handle, |_, window, cx| frame(window, cx)).unwrap();
+    again.read_with(cx, |s, cx| {
+        assert_eq!(s.panel_group(PanelKind::Mixer, cx), None);
+        assert!(s.float_window(PanelKind::Mixer, cx).is_some(), "se restaura");
+        assert!(s.panel_group(PanelKind::Scenes, cx).is_some());
+    });
+    again.update(cx, |s, cx| s.main().update(cx, |m, _| m.engine.shutdown()));
+
+    // De vuelta: al dock, junto a fuentes, y la ventana se cierra.
+    toggle(cx, PanelKind::Mixer);
+    shell.read_with(cx, |s, cx| {
+        assert!(s.panel_group(PanelKind::Mixer, cx).is_some());
+        assert!(s.float_window(PanelKind::Mixer, cx).is_none());
+    });
+    assert!(cx.update_window(float, |_, _, _| ()).is_err(), "la ventana se ha cerrado");
+    assert!(main.read_with(cx, |m, _| m.config.ui.floating_panels.is_empty()));
+
+    // El chat fuera y «Restablecer paneles»: vuelve a su sitio de siempre.
+    toggle(cx, PanelKind::Chat);
+    assert_eq!(shell.read_with(cx, |s, cx| s.panel_group(PanelKind::Chat, cx)), None);
+    cx.update_window(handle, |_, window, cx| shell.update(cx, |s, cx| s.reset_panels(window, cx))).unwrap();
+    cx.run_until_parked();
+    shell.read_with(cx, |s, cx| {
+        assert!(s.panel_group(PanelKind::Chat, cx).is_some());
+        assert!(s.float_window(PanelKind::Chat, cx).is_none());
+    });
+    assert!(main.read_with(cx, |m, _| m.config.ui.floating_panels.is_empty()));
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
 #[gpui_kit::test]
 fn mouse_buttons_are_learned_and_run_their_action(cx: &mut TestAppContext) {
     let (_, main) = open(cx);

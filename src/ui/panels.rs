@@ -62,6 +62,15 @@ impl PanelKind {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<PanelKind> {
+        PanelKind::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// Se puede sacar a su propia ventana (la vista previa no: es la ventana).
+    pub fn can_float(self) -> bool {
+        self != PanelKind::Preview
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             PanelKind::Preview => tr("Vista previa", "Preview"),
@@ -154,7 +163,36 @@ impl PreviewSlot {
 
 type VisibleHook = Rc<dyn Fn(&App) -> bool>;
 type ShownHook = Rc<dyn Fn(bool, &mut App)>;
-type GripHook = Rc<dyn Fn(PanelGrip, &mut App)>;
+type GripHook = Rc<dyn Fn(Option<PanelGrip>, &mut App)>;
+
+/// El botón de la cabecera que saca un panel a su propia ventana o lo devuelve
+/// al dock.
+#[derive(Clone)]
+pub struct FloatToggle {
+    /// Está en su propia ventana.
+    pub floating: bool,
+    pub toggle: Rc<dyn Fn(&mut App)>,
+}
+
+/// El botón de `toggle` para la cabecera de un panel.
+pub fn float_button(id: impl Into<ElementId>, toggle: Option<&FloatToggle>) -> Option<gpui_kit::component::button::Button> {
+    use gpui_kit::component::Sizable as _;
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    let toggle = toggle?.clone();
+    let (icon, tip) = if toggle.floating {
+        ("panel-right", tr("Devolver el panel a la ventana principal", "Put the panel back in the main window"))
+    } else {
+        ("external-link", tr("Sacar el panel a su propia ventana", "Move the panel to its own window"))
+    };
+    Some(
+        Button::new(id)
+            .ghost()
+            .xsmall()
+            .icon(super::twitch::lucide(icon))
+            .tooltip(tip)
+            .on_click(move |_, _, cx| (toggle.toggle)(cx)),
+    )
+}
 
 /// Lo que cada panel cuenta a quien lo creó.
 #[derive(Default)]
@@ -201,6 +239,14 @@ impl AppPanel {
         Self { kind: PanelKind::Preview, body: Body::Slot(slot), focus: cx.focus_handle(), hooks }
     }
 
+    /// La vista que pinta (no la hay para la vista previa).
+    pub fn view(&self) -> Option<AnyView> {
+        match &self.body {
+            Body::View(view) => Some(view.clone()),
+            Body::Slot(_) => None,
+        }
+    }
+
     fn shown(&self, shown: bool, cx: &mut App) {
         if let Some(hook) = self.hooks.shown.clone() {
             hook(shown, cx);
@@ -241,12 +287,16 @@ impl BasePanel for AppPanel {
     fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(hook) = self.hooks.grip.clone() {
             let grip = PanelGrip { panel: PanelId::from(cx.entity_id()), group, title: self.kind.title().into() };
-            hook(grip, cx);
+            hook(Some(grip), cx);
         }
     }
 
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.shown(false, cx);
+        // Fuera del dock (en su propia ventana) ya no se arrastra a otro sitio.
+        if let Some(hook) = self.hooks.grip.clone() {
+            hook(None, cx);
+        }
     }
 }
 
@@ -525,19 +575,34 @@ pub struct DefaultSizes {
 /// La distribución de siempre: la vista previa con el chat (y los paneles web,
 /// de pestaña con él) a la derecha y, debajo, escenas, fuentes, mezclador,
 /// destinos y controles en fila.
+/// Los de `floating` están en su propia ventana y no entran.
 pub fn default_layout(
     panels: &[Entity<AppPanel>; 7],
     web: &[Entity<WebPanel>],
+    floating: &[PanelKind],
     sizes: &DefaultSizes,
     cx: &App,
 ) -> DockLayout {
+    let docked = |kind: &PanelKind| !floating.contains(kind);
     let tabs = |kind: PanelKind| DockLayout::tabs().panel_view(panel_handle(panels[kind as usize].clone()), cx);
-    let chat = web.iter().fold(tabs(PanelKind::Chat), |tabs, page| tabs.panel_view(panel_handle(page.clone()), cx));
-    let top = DockLayout::h_split().child(tabs(PanelKind::Preview), None).child(chat, Some(px(sizes.chat)));
-    let bottom = [PanelKind::Scenes, PanelKind::Sources, PanelKind::Mixer, PanelKind::Destinations, PanelKind::Controls]
+    let chat = docked(&PanelKind::Chat).then(|| tabs(PanelKind::Chat));
+    let chat = web.iter().fold(chat, |tabs, page| {
+        Some(tabs.unwrap_or_else(DockLayout::tabs).panel_view(panel_handle(page.clone()), cx))
+    });
+    let top = DockLayout::h_split().child(tabs(PanelKind::Preview), None);
+    let top = match chat {
+        Some(chat) => top.child(chat, Some(px(sizes.chat))),
+        None => top,
+    };
+    let row: Vec<_> = [PanelKind::Scenes, PanelKind::Sources, PanelKind::Mixer, PanelKind::Destinations, PanelKind::Controls]
         .into_iter()
         .zip(sizes.columns)
-        .fold(DockLayout::h_split(), |row, (kind, width)| row.child(tabs(kind), width.map(px)));
+        .filter(|(kind, _)| docked(kind))
+        .collect();
+    if row.is_empty() {
+        return top;
+    }
+    let bottom = row.into_iter().fold(DockLayout::h_split(), |row, (kind, width)| row.child(tabs(kind), width.map(px)));
     DockLayout::v_split().child(top, None).child(bottom, Some(px(sizes.bottom)))
 }
 
@@ -545,8 +610,7 @@ pub fn default_layout(
 /// paneles (los web abiertos incluidos); si no, la de siempre.
 pub fn restore(
     area: &Entity<DockArea>,
-    panels: &[Entity<AppPanel>; 7],
-    web: &[Entity<WebPanel>],
+    (panels, web, floating): (&[Entity<AppPanel>; 7], &[Entity<WebPanel>], &[PanelKind]),
     saved: Option<&serde_json::Value>,
     default: DockLayout,
     window: &mut Window,
@@ -571,7 +635,7 @@ pub fn restore(
     let ids: Vec<u32> = web.iter().map(|page| page.read(cx).id).collect();
     let state = saved
         .and_then(|value| serde_json::from_value::<DockAreaState>(value.clone()).ok())
-        .filter(|state| state.version == Some(LAYOUT_VERSION) && complete(state, &ids));
+        .filter(|state| state.version == Some(LAYOUT_VERSION) && complete(state, &ids, floating));
     area.update(cx, |area, cx| {
         let loaded = state.is_some_and(|state| area.load(state, window, cx).is_ok());
         if !loaded {
@@ -587,9 +651,10 @@ fn web_id(info: &PanelInfo) -> Option<u32> {
     }
 }
 
-/// Una distribución guardada sirve si tiene cada panel exactamente una vez,
-/// los web justo los abiertos (`web`), y ningún dock lateral: todo va en el centro.
-fn complete(state: &DockAreaState, web: &[u32]) -> bool {
+/// Una distribución guardada sirve si tiene cada panel exactamente una vez
+/// (ninguna los que están en su propia ventana, `floating`), los web justo los
+/// abiertos (`web`), y ningún dock lateral: todo va en el centro.
+fn complete(state: &DockAreaState, web: &[u32], floating: &[PanelKind]) -> bool {
     fn walk<'a>(state: &'a PanelState, names: &mut Vec<&'a str>, web: &mut Vec<Option<u32>>) {
         if state.panel_name == WEB_PANEL {
             web.push(web_id(&state.info));
@@ -608,7 +673,8 @@ fn complete(state: &DockAreaState, web: &[u32]) -> bool {
     let mut expected: Vec<_> = web.iter().copied().map(Some).collect();
     expected.sort();
     found.sort();
-    PanelKind::ALL.iter().all(|kind| names.iter().filter(|name| **name == kind.name()).count() == 1) && found == expected
+    let count = |kind: &PanelKind| names.iter().filter(|name| **name == kind.name()).count();
+    PanelKind::ALL.iter().all(|kind| count(kind) == usize::from(!floating.contains(kind))) && found == expected
 }
 
 /// La distribución actual, para guardarla.
@@ -630,7 +696,7 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn incomplete_layouts_are_ignored() {
-        assert!(!complete(&DockAreaState::default(), &[]), "sin paneles");
+        assert!(!complete(&DockAreaState::default(), &[], &[]), "sin paneles");
     }
 
     #[core::prelude::v1::test]
@@ -643,14 +709,20 @@ mod tests {
         let mut center = PanelState::new("root");
         center.children = PanelKind::ALL.iter().map(|k| PanelState::new(k.name())).collect();
         let mut state = DockAreaState { center, ..DockAreaState::default() };
-        assert!(complete(&state, &[]));
+        assert!(complete(&state, &[], &[]));
         state.center.children.push(panel(WEB_PANEL, serde_json::json!({ "id": 4 })));
-        assert!(complete(&state, &[4]));
-        assert!(!complete(&state, &[]), "uno que ya no está abierto");
-        assert!(!complete(&state, &[4, 5]), "falta uno abierto");
+        assert!(complete(&state, &[4], &[]));
+        assert!(!complete(&state, &[], &[]), "uno que ya no está abierto");
+        assert!(!complete(&state, &[4, 5], &[]), "falta uno abierto");
         state.center.children.push(panel(WEB_PANEL, serde_json::json!({ "id": 4 })));
-        assert!(!complete(&state, &[4]), "repetido");
+        assert!(!complete(&state, &[4], &[]), "repetido");
         assert_eq!(web_id(&PanelInfo::panel(serde_json::json!({ "id": 7 }))), Some(7));
+        state.center.children.pop();
+        // En su propia ventana: no puede estar también en el dock.
+        assert!(!complete(&state, &[4], &[PanelKind::Mixer]));
+        state.center.children.retain(|child| child.panel_name != "mixer");
+        assert!(complete(&state, &[4], &[PanelKind::Mixer]));
+        assert!(!complete(&state, &[4], &[]), "falta el mezclador");
         assert_eq!(web_id(&PanelInfo::panel(serde_json::Value::Null)), None);
     }
 }

@@ -2270,6 +2270,18 @@ impl Shell {
         });
     }
 
+    /// Pulsa el botón que saca `kind` a su ventana (o lo devuelve).
+    #[cfg(test)]
+    pub fn toggle_float_panel(&self, kind: PanelKind, window: &mut Window, cx: &mut App) {
+        self.dock.update(cx, |dock, cx| dock.toggle_float(kind, window, cx));
+    }
+
+    /// La ventana propia de `kind`, si está en una.
+    #[cfg(test)]
+    pub fn float_window(&self, kind: PanelKind, cx: &App) -> Option<AnyWindowHandle> {
+        self.dock.read(cx).floating.iter().find(|(k, _)| *k == kind).and_then(|(_, handle)| *handle)
+    }
+
     /// El grupo de pestañas del panel web `id`, si está en el dock.
     #[cfg(test)]
     pub fn web_panel_group(&self, id: u32, cx: &App) -> Option<gpui_kit::component::dock::NodeId> {
@@ -2452,30 +2464,10 @@ impl Render for Shell {
                             }
                         })
                     })
-                    // El nivel de los vúmetros, encima de sus pistas (ver `MeterSlots`).
-                    .child({
-                        let slots = self.meter_slots.clone();
-                        let meters = self.meters.read(cx);
-                        let db = meters.db;
-                        let m = main.read(cx);
-                        let audio = &m.config.audio;
-                        let mut active = [None; meters::BARS / 2];
-                        active[0] = Some(audio.mic_enabled && !audio.mic_muted);
-                        active[1] = Some(audio.system_enabled && !audio.system_muted);
-                        active[2] = Some(true);
-                        for (ix, source) in meters.sources.iter().enumerate() {
-                            active[3 + ix] = source.and_then(|(id, _)| m.camera_audio(id)).map(|(_, a)| !a.muted);
-                        }
-                        active[meters::SPEECH_BAR / 2] = Some(m.config.chat.speech.enabled && !audio.speech_muted);
-                        let gray = cx.theme().border;
-                        canvas(
-                            |_, _, _| {},
-                            move |_, _, window, _| paint_meter_levels(window, &slots.borrow(), db, active, gray),
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
+                    // El nivel de los vúmetros, encima de sus pistas (ver `MeterSlots`);
+                    // con el mezclador en su propia ventana, los pinta ésa.
+                    .when(!self.dock.read(cx).is_floating(PanelKind::Mixer), |el| {
+                        el.child(meter_levels(&self.meter_slots, &self.meters, main, cx))
                     }),
             )
             .child(
@@ -3153,6 +3145,12 @@ struct Dock {
     web_synced: Vec<crate::config::WebDock>,
     /// Pide a `Shell` que vuelva a colocar las páginas web.
     repaint: panels::Repaint,
+    /// La ventana principal (la del dock).
+    window: AnyWindowHandle,
+    /// Los paneles en su propia ventana, y cuál (`None` mientras se abre).
+    floating: Vec<(PanelKind, Option<AnyWindowHandle>)>,
+    /// El chat, para cambiar su botón de sacar a una ventana.
+    chat: Entity<LivePanel>,
     meters: Entity<Meters>,
     /// Dónde quedó cada barra de los vúmetros (ver `paint_meter_levels`).
     meter_slots: MeterSlots,
@@ -3200,6 +3198,8 @@ struct DockColumn {
     panel: DockPanel,
     /// Para arrastrarla desde su cabecera a otro sitio de la ventana.
     grip: Option<PanelGrip>,
+    /// El botón que la saca a su propia ventana o la devuelve.
+    float: Option<panels::FloatToggle>,
     #[cfg(test)]
     renders: usize,
     _subs: Vec<Subscription>,
@@ -3222,6 +3222,7 @@ impl DockColumn {
             main,
             panel,
             grip: None,
+            float: None,
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -3256,6 +3257,11 @@ impl Render for DockColumn {
                 }
                 d.controls_panel(m, hold, self.dock.clone(), cx)
             }
+        };
+        let float = panels::float_button(SharedString::from(format!("panel-window-{}", content.title)), self.float.as_ref());
+        let content = PanelContent {
+            actions: h_flex().gap_1().child(content.actions).children(float).into_any_element(),
+            ..content
         };
         // Como raíz de una vista cacheada, ocupa todo el hueco de su panel.
         root.child(panel_frame(content, grip.as_ref(), cx))
@@ -3336,7 +3342,7 @@ struct MixerChannel {
     enable: Option<MixerAction>,
 }
 
-type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS]>>;
+pub(super) type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS]>>;
 
 /// Barra de estado: vista cacheada propia, que se repinta cada segundo (CPU,
 /// memoria, fps) sin reconstruir el resto de la ventana.
@@ -3431,7 +3437,7 @@ impl Dock {
                     }),
                     grip: Some(Rc::new(move |g, cx: &mut App| {
                         grip.update(cx, |column, cx| {
-                            column.grip = Some(g);
+                            column.grip = g;
                             cx.notify();
                         })
                         .ok();
@@ -3441,15 +3447,22 @@ impl Dock {
                 cx.new(|cx| AppPanel::new(kind, column.into(), hooks, cx))
             }
         });
+        // Los que estaban en su propia ventana no entran en el dock: se abren después.
+        let mut floating_kinds: Vec<PanelKind> = Vec::new();
+        for saved in &main.read(cx).config.ui.floating_panels {
+            if let Some(kind) = PanelKind::from_name(&saved.panel).filter(|k| k.can_float() && !floating_kinds.contains(k)) {
+                floating_kinds.push(kind);
+            }
+        }
         let web_synced = main.read(cx).config.ui.web_docks.clone();
         let web_panels: Vec<_> = web_synced
             .iter()
             .filter(|d| d.open)
             .map(|d| Self::web_panel(d, area.downgrade(), &repaint, cx))
             .collect();
-        let default = Self::default_layout(&main, &app_panels, &web_panels, window, cx);
+        let default = Self::default_layout(&main, &app_panels, &web_panels, &floating_kinds, window, cx);
         let saved = main.read(cx).config.ui.dock_layout.clone();
-        panels::restore(&area, &app_panels, &web_panels, saved.as_ref(), default, window, cx);
+        panels::restore(&area, (&app_panels, &web_panels, &floating_kinds), saved.as_ref(), default, window, cx);
         let saved_layout = panels::dump(&area, cx);
         let _subs = vec![
             cx.observe_in(&main, window, |this: &mut Self, _, window, cx| {
@@ -3472,7 +3485,7 @@ impl Dock {
                 }
             }),
         ];
-        Self {
+        let this = Self {
             main,
             area,
             app_panels,
@@ -3481,6 +3494,9 @@ impl Dock {
             web_panels,
             web_synced,
             repaint,
+            window: window.window_handle(),
+            floating: floating_kinds.iter().map(|kind| (*kind, None)).collect(),
+            chat,
             meters,
             meter_slots,
             live: (false, false, false, [None; crate::engine::MAX_SOURCE_METERS], false),
@@ -3491,7 +3507,21 @@ impl Dock {
             #[cfg(test)]
             renders: 0,
             _subs,
-        }
+        };
+        // Ya creado: los botones de sacar a una ventana y las ventanas que había.
+        cx.defer_in(window, |this, window, cx| {
+            this.refresh_float_buttons(cx);
+            let saved = this.main.read(cx).config.ui.floating_panels.clone();
+            for (kind, _) in this.floating.clone() {
+                let Some(saved) = saved.iter().find(|f| f.panel == kind.name()) else { continue };
+                let [x, y, w, h] = saved.bounds;
+                let bounds = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+                let on_screen = cx.displays().iter().any(|d| d.bounds().intersects(&bounds));
+                let bounds = if on_screen && w >= 120. && h >= 100. { Some(bounds) } else { None };
+                this.open_float(kind, bounds, saved.attached, window, cx);
+            }
+        });
+        this
     }
 
     /// La distribución de siempre, con los anchos y el alto que se usaban antes
@@ -3500,6 +3530,7 @@ impl Dock {
         main: &Entity<MainView>,
         app_panels: &[Entity<AppPanel>; 7],
         web: &[Entity<WebPanel>],
+        floating: &[PanelKind],
         window: &Window,
         cx: &App,
     ) -> gpui_kit::component::dock::DockLayout {
@@ -3510,7 +3541,206 @@ impl Dock {
             bottom: clamp_dock_height(ui.dock_height, window.viewport_size().height.into()) + COLUMN_GAP,
             chat: super::live_panel::PANEL_WIDTH,
         };
-        panels::default_layout(app_panels, web, &sizes, cx)
+        panels::default_layout(app_panels, web, floating, &sizes, cx)
+    }
+
+    /// `kind` está en su propia ventana.
+    fn is_floating(&self, kind: PanelKind) -> bool {
+        self.floating.iter().any(|(k, _)| *k == kind)
+    }
+
+    /// El botón de la cabecera de `kind` que lo saca a su ventana o lo devuelve.
+    fn float_toggle(&self, kind: PanelKind, cx: &mut Context<Self>) -> panels::FloatToggle {
+        let (dock, window) = (cx.weak_entity(), self.window);
+        panels::FloatToggle {
+            floating: self.is_floating(kind),
+            toggle: Rc::new(move |cx| {
+                let dock = dock.clone();
+                // Después: el botón está en la vista que el cambio va a quitar de su sitio.
+                cx.defer(move |cx| {
+                    window.update(cx, |_, window, cx| dock.update(cx, |dock, cx| dock.toggle_float(kind, window, cx))).ok();
+                });
+            }),
+        }
+    }
+
+    fn refresh_float_buttons(&mut self, cx: &mut Context<Self>) {
+        for kind in PanelKind::ALL.into_iter().filter(|kind| kind.can_float()) {
+            let toggle = self.float_toggle(kind, cx);
+            match kind {
+                PanelKind::Chat => self.chat.update(cx, |chat, cx| chat.set_float_toggle(toggle, cx)),
+                _ => self.panels[kind as usize - 1].update(cx, |column, cx| {
+                    column.float = Some(toggle);
+                    cx.notify();
+                }),
+            }
+        }
+    }
+
+    fn toggle_float(&mut self, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_floating(kind) {
+            self.redock(kind, window, cx);
+        } else {
+            self.float(kind, window, cx);
+        }
+    }
+
+    /// Saca `kind` del dock a su propia ventana, pegada a la principal.
+    fn float(&mut self, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
+        if !kind.can_float() || self.is_floating(kind) {
+            return;
+        }
+        let panel = self.app_panels[kind as usize].clone();
+        self.area.update(cx, |area, cx| area.remove_panel(panel, window, cx));
+        self.floating.push((kind, None));
+        self.open_float(kind, None, true, window, cx);
+        self.refresh_float_buttons(cx);
+        cx.notify();
+    }
+
+    /// Abre la ventana de `kind` en `bounds` (o junto a la principal, `window`).
+    fn open_float(
+        &mut self,
+        kind: PanelKind,
+        bounds: Option<Bounds<Pixels>>,
+        attached: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.app_panels[kind as usize].read(cx).view() else { return };
+        let main_window = self.window;
+        let (bounds, attached) = match bounds {
+            Some(bounds) => (bounds, attached),
+            None => beside(kind, window.bounds(), window.display(cx).map(|d| d.bounds())),
+        };
+        self.main.update(cx, |m, _| {
+            let entry = crate::config::FloatingPanel { panel: kind.name().into(), bounds: bounds_array(bounds), attached };
+            let list = &mut m.config.ui.floating_panels;
+            match list.iter_mut().find(|f| f.panel == entry.panel) {
+                Some(saved) if *saved == entry => {}
+                Some(saved) => {
+                    *saved = entry;
+                    m.dirty = true;
+                }
+                None => {
+                    list.push(entry);
+                    m.dirty = true;
+                }
+            }
+        });
+        let levels = (kind == PanelKind::Mixer).then(|| (self.meter_slots.clone(), self.meters.clone(), self.main.clone()));
+        let dock = cx.weak_entity();
+        // Después: GPUI pinta la ventana nueva al abrirla, y su panel lee el dock.
+        cx.defer(move |cx| {
+            let moved: super::float_panel::Moved = Rc::new({
+                let dock = dock.clone();
+                move |bounds, attached, cx| {
+                    dock.update(cx, |dock, cx| dock.float_moved(kind, bounds, attached, cx)).ok();
+                }
+            });
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions { title: Some(kind.title().into()), ..Default::default() }),
+                kind: WindowKind::Normal,
+                is_movable: true,
+                is_resizable: true,
+                window_min_size: Some(size(px(200.), px(160.))),
+                ..WindowOptions::default()
+            };
+            let opened = gpui_kit::open_window(options, cx, |window, cx| {
+                let setup = super::float_panel::FloatSetup { kind, view, main_window, levels, moved, attached };
+                cx.new(|cx| super::float_panel::FloatWindow::new(setup, window, cx))
+            });
+            match opened {
+                Ok((handle, _)) => {
+                    // Al cerrarla, el panel vuelve al dock.
+                    let back = dock.clone();
+                    handle
+                        .update(cx, |_, window, cx| {
+                            window.on_window_should_close(cx, move |_, cx| {
+                                let back = back.clone();
+                                cx.defer(move |cx| {
+                                    main_window
+                                        .update(cx, |_, window, cx| back.update(cx, |dock, cx| dock.redock(kind, window, cx)))
+                                        .ok();
+                                });
+                                true
+                            });
+                        })
+                        .ok();
+                    dock.update(cx, |dock, _| {
+                        if let Some((_, slot)) = dock.floating.iter_mut().find(|(k, _)| *k == kind) {
+                            *slot = Some(handle);
+                        }
+                    })
+                    .ok();
+                }
+                Err(error) => {
+                    log::warn!("Ventana del panel {}: {error:#}", kind.name());
+                    main_window
+                        .update(cx, |_, window, cx| dock.update(cx, |dock, cx| dock.redock(kind, window, cx)))
+                        .ok();
+                }
+            }
+        });
+    }
+
+    /// La ventana de `kind` se ha movido (y pegado o despegado): se recuerda.
+    fn float_moved(&mut self, kind: PanelKind, bounds: Bounds<Pixels>, attached: bool, cx: &mut Context<Self>) {
+        self.main.update(cx, |m, _| {
+            if let Some(saved) = m.config.ui.floating_panels.iter_mut().find(|f| f.panel == kind.name()) {
+                let entry = crate::config::FloatingPanel { panel: saved.panel.clone(), bounds: bounds_array(bounds), attached };
+                if *saved != entry {
+                    *saved = entry;
+                    m.dirty = true;
+                }
+            }
+        });
+    }
+
+    /// Devuelve `kind` al dock, junto a los paneles que suele tener al lado.
+    fn redock(&mut self, kind: PanelKind, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::base::Placement;
+        use gpui_kit::component::dock::{DockPlacement, InsertTarget, PanelId};
+        let Some(ix) = self.floating.iter().position(|(k, _)| *k == kind) else { return };
+        let (_, handle) = self.floating.remove(ix);
+        self.main.update(cx, |m, _| {
+            m.config.ui.floating_panels.retain(|f| f.panel != kind.name());
+            m.dirty = true;
+        });
+        if let Some(handle) = handle {
+            // Si se está cerrando ella misma, ya no está y no pasa nada.
+            cx.defer(move |cx| {
+                handle.update(cx, |_, window, _| window.remove_window()).ok();
+            });
+        }
+        // Las columnas, junto a la anterior que siga en el dock (o la siguiente);
+        // el chat, a la derecha de la vista previa.
+        const ROW: [PanelKind; 5] =
+            [PanelKind::Scenes, PanelKind::Sources, PanelKind::Mixer, PanelKind::Destinations, PanelKind::Controls];
+        let docked = |k: &PanelKind| *k != kind && !self.is_floating(*k);
+        let neighbour = match ROW.iter().position(|k| *k == kind) {
+            Some(at) => ROW[..at]
+                .iter()
+                .rev()
+                .find(|k| docked(k))
+                .map(|k| (*k, Placement::Right))
+                .or_else(|| ROW[at + 1..].iter().find(|k| docked(k)).map(|k| (*k, Placement::Left)))
+                .unwrap_or((PanelKind::Preview, Placement::Bottom)),
+            None => (PanelKind::Preview, Placement::Right),
+        };
+        let panel = self.app_panels[kind as usize].clone();
+        let id = PanelId::from(panel.entity_id());
+        let next_to = PanelId::from(self.app_panels[neighbour.0 as usize].entity_id());
+        let size = (kind == PanelKind::Chat).then_some(px(super::live_panel::PANEL_WIDTH));
+        self.area.update(cx, |area, cx| {
+            area.add_panel(panel, DockPlacement::Center, None, window, cx);
+            if let Some(node) = area.layout(DockPlacement::Center).and_then(|tree| tree.find_panel_node(next_to)) {
+                area.move_panel(id, InsertTarget::Split { node, placement: neighbour.1, size }, window, cx);
+            }
+        });
+        self.refresh_float_buttons(cx);
+        cx.notify();
     }
 
     /// El panel de la página `dock`.
@@ -3611,7 +3841,17 @@ impl Dock {
             m.config.ui.dock_height = 0.;
             m.dirty = true;
         });
-        let default = Self::default_layout(&self.main, &self.app_panels, &self.web_panels, window, cx);
+        // Los que estaban en su propia ventana vuelven a su sitio de siempre.
+        for (_, handle) in std::mem::take(&mut self.floating) {
+            if let Some(handle) = handle {
+                cx.defer(move |cx| {
+                    handle.update(cx, |_, window, _| window.remove_window()).ok();
+                });
+            }
+        }
+        self.main.update(cx, |m, _| m.config.ui.floating_panels.clear());
+        self.refresh_float_buttons(cx);
+        let default = Self::default_layout(&self.main, &self.app_panels, &self.web_panels, &[], window, cx);
         self.area.update(cx, |area, cx| area.set_center(default, window, cx));
         // La de siempre no se guarda: se rehace al arrancar.
         self.saved_layout = panels::dump(&self.area, cx);
@@ -5264,6 +5504,53 @@ impl Render for Dock {
 /// lo haría el panel: la escala de color hasta el nivel si el canal está
 /// activo y una barra gris si no. `active`: micro, sistema, máster y el audio de
 /// cada capturadora (`None`: esa pista no está en el mezclador y no se pinta).
+fn bounds_array(bounds: Bounds<Pixels>) -> [f32; 4] {
+    [bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height].map(f32::from)
+}
+
+/// Dónde se abre un panel que se saca a su propia ventana: pegado a la derecha
+/// de la principal, o a la izquierda si no cabe en la pantalla; si tampoco,
+/// encima de ella (y sin pegar). Devuelve también si queda pegado.
+fn beside(kind: PanelKind, main: Bounds<Pixels>, display: Option<Bounds<Pixels>>) -> (Bounds<Pixels>, bool) {
+    let size = match kind {
+        PanelKind::Chat => size(px(super::live_panel::PANEL_WIDTH + 20.), main.size.height.min(px(760.))),
+        PanelKind::Mixer => size(px(360.), px(420.)),
+        _ => size(px(300.), main.size.height.min(px(520.))),
+    };
+    let fits = |x: Pixels| display.is_none_or(|d| x >= d.left() && x + size.width <= d.right());
+    if fits(main.right()) {
+        (Bounds::new(point(main.right(), main.top()), size), true)
+    } else if fits(main.left() - size.width) {
+        (Bounds::new(point(main.left() - size.width, main.top()), size), true)
+    } else {
+        (Bounds::new(point(main.right() - size.width - px(24.), main.top() + px(64.)), size), false)
+    }
+}
+
+/// El nivel de los vúmetros, encima de sus pistas (ver `MeterSlots`): una capa
+/// que ocupa la ventana en la que está el mezclador.
+pub(super) fn meter_levels(slots: &MeterSlots, meters: &Entity<Meters>, main: &Entity<MainView>, cx: &App) -> impl IntoElement {
+    let slots = slots.clone();
+    let meters = meters.read(cx);
+    let db = meters.db;
+    let m = main.read(cx);
+    let audio = &m.config.audio;
+    let mut active = [None; meters::BARS / 2];
+    active[0] = Some(audio.mic_enabled && !audio.mic_muted);
+    active[1] = Some(audio.system_enabled && !audio.system_muted);
+    active[2] = Some(true);
+    for (ix, source) in meters.sources.iter().enumerate() {
+        active[3 + ix] = source.and_then(|(id, _)| m.camera_audio(id)).map(|(_, a)| !a.muted);
+    }
+    active[meters::SPEECH_BAR / 2] = Some(m.config.chat.speech.enabled && !audio.speech_muted);
+    let gray = cx.theme().border;
+    canvas(|_, _, _| {}, move |_, _, window, _| paint_meter_levels(window, &slots.borrow(), db, active, gray))
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+}
+
 fn paint_meter_levels(
     window: &mut Window,
     slots: &[Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS],

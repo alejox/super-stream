@@ -103,6 +103,7 @@ pub struct LivePanel {
     placeholders_english: bool,
     /// Para arrastrar el panel desde su cabecera a otro sitio de la ventana.
     grip: Option<super::panels::PanelGrip>,
+    float_toggle: Option<super::panels::FloatToggle>,
     /// Veces que se ha construido (para comprobar qué se repinta).
     #[cfg(test)]
     renders: usize,
@@ -180,6 +181,7 @@ impl LivePanel {
             suggestions_dismissed: false,
             placeholders_english: crate::i18n::is_english(),
             grip: None,
+            float_toggle: None,
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -189,8 +191,14 @@ impl LivePanel {
     }
 
     /// El panel ha entrado en un grupo del dock: desde ahora se arrastra por su cabecera.
-    pub fn set_grip(&mut self, grip: super::panels::PanelGrip, cx: &mut Context<Self>) {
-        self.grip = Some(grip);
+    pub fn set_grip(&mut self, grip: Option<super::panels::PanelGrip>, cx: &mut Context<Self>) {
+        self.grip = grip;
+        cx.notify();
+    }
+
+    /// El botón para sacar el panel a su propia ventana (o devolverlo).
+    pub fn set_float_toggle(&mut self, toggle: super::panels::FloatToggle, cx: &mut Context<Self>) {
+        self.float_toggle = Some(toggle);
         cx.notify();
     }
 
@@ -1081,6 +1089,7 @@ impl Render for LivePanel {
                     })),
             )
             .child(self.float_menu(floating, click_through, cx))
+            .children(super::panels::float_button("chat-panel-window", self.float_toggle.as_ref()))
             .when(speaking, |el| {
                 el.child(
                     Button::new("chat-speech-skip")

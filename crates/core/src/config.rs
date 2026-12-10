@@ -2366,6 +2366,18 @@ pub struct TwitchAccount {
     pub refresh_token: String,
 }
 
+/// Un panel en su propia ventana.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FloatingPanel {
+    /// El nombre del panel en la distribución del dock («mixer», «chat»…).
+    pub panel: String,
+    /// Posición y tamaño de la ventana: x, y, ancho, alto (puntos de pantalla).
+    pub bounds: [f32; 4],
+    /// Pegada (con imán) a la ventana principal: se mueve con ella.
+    #[serde(default)]
+    pub attached: bool,
+}
+
 /// Un panel del dock con una página web.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WebDock {
@@ -2426,6 +2438,9 @@ pub struct UiSettings {
     /// Paneles con una página web (paneles de plugins, alertas, actividad…).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub web_docks: Vec<WebDock>,
+    /// Paneles sacados del dock a su propia ventana.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub floating_panels: Vec<FloatingPanel>,
     /// Faders del mezclador en vertical (columnas, como una mesa de mezclas) en
     /// lugar de en horizontal (filas).
     pub mixer_vertical: bool,
