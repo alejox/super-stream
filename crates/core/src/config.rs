@@ -2375,6 +2375,10 @@ pub struct UiSettings {
     pub dock_columns: Vec<f32>,
     /// Altura (px) del panel inferior, sin la barra de estado. 0: la de por defecto.
     pub dock_height: f32,
+    /// Dónde está cada panel de la ventana (lo guarda el dock tal cual). Sin
+    /// ella, la distribución de siempre con `dock_columns` y `dock_height`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dock_layout: Option<serde_json::Value>,
     /// Faders del mezclador en vertical (columnas, como una mesa de mezclas) en
     /// lugar de en horizontal (filas).
     pub mixer_vertical: bool,

@@ -44,7 +44,10 @@ fn open_shell(cx: &mut TestAppContext, config: Config) -> (AnyWindowHandle, Enti
             })
         })
         .expect("open window");
-    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    // El segundo coloca la vista previa sobre su hueco del dock.
+    for _ in 0..2 {
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    }
     (handle, shell)
 }
 
@@ -683,30 +686,32 @@ mod countdown {
     }
 }
 
-/// Las columnas cacheadas se maquetan como raíz: deben ocupar su columna (ni
-/// más ni menos) y la barra de estado todo el ancho de la ventana.
+/// Los paneles del dock (vistas cacheadas) ocupan su hueco, en fila y sin
+/// pisarse, y la barra de estado todo el ancho de la ventana.
 #[gpui_kit::test]
 #[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
 fn cached_dock_panels_fill_their_columns(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, test_config());
-    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
-    let columns = shell.read_with(cx, |shell, cx| shell.dock_columns(cx));
-    let sizes: Vec<f32> = columns.read_with(cx, |c, _| c.sizes().iter().map(|w| f32::from(*w)).collect());
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
-    let width = |cx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
-        f32::from(cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}")).size.width)
+    let bounds = |cx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+        cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"))
     };
-    // Cada panel ocupa su columna menos 4 + 4 px de separación.
-    for (ix, title) in ["Escenas", "Fuentes", "Mezclador de audio", "Destinos", "Controles"].into_iter().enumerate() {
-        let selector: &'static str = Box::leak(format!("panel-{title}").into_boxed_str());
-        assert_eq!(width(&mut cx, selector), sizes[ix] - 8., "{title}: {sizes:?}");
+    let panels: Vec<_> = ["Escenas", "Fuentes", "Mezclador de audio", "Destinos", "Controles"]
+        .into_iter()
+        .map(|title| bounds(&mut cx, Box::leak(format!("panel-{title}").into_boxed_str())))
+        .collect();
+    for pair in panels.windows(2) {
+        assert_eq!(pair[0].top(), pair[1].top(), "{panels:?}");
+        assert!(pair[0].right() <= pair[1].left(), "sin pisarse: {panels:?}");
     }
-    // Controles: además, 12 + 12 de margen.
-    assert_eq!(width(&mut cx, "toggle-stream"), sizes[4] - 32., "{sizes:?}");
-    assert!(width(&mut cx, "mixer-mic-device") <= sizes[2] - 32., "{sizes:?}");
+    assert!(panels.iter().all(|b| f32::from(b.size.width) > 100.), "{panels:?}");
+    let width = |b: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(b.size.width);
+    // 4 + 4 px de separación y 12 + 12 de margen.
+    assert_eq!(width(bounds(&mut cx, "toggle-stream")), width(panels[4]) - 32., "{panels:?}");
+    assert!(width(bounds(&mut cx, "mixer-mic-device")) <= width(panels[2]) - 32., "{panels:?}");
     let window_width = cx.update(|window, _| f32::from(window.viewport_size().width));
-    assert_eq!(width(&mut cx, "status-bar"), window_width);
+    assert_eq!(width(bounds(&mut cx, "status-bar")), window_width);
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 

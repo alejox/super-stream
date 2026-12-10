@@ -1,9 +1,9 @@
-//! Deshacer y rehacer, copiar y pegar, y columnas redimensionables del panel inferior.
+//! Deshacer y rehacer, copiar y pegar, y la distribución de los paneles.
 
 use super::{frame, open, test_config};
 use crate::config::{MouseAction, MouseBinding, SourceKind};
 use crate::ui::main_view::Shell;
-use gpui_kit::{AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size};
 
 #[gpui_kit::test]
 fn undo_and_redo_canvas_scene_and_source_edits(cx: &mut TestAppContext) {
@@ -90,8 +90,11 @@ fn copy_and_paste_sources_and_scenes(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
 }
 
+/// Los anchos que se guardaban antes de poder mover los paneles siguen valiendo
+/// para la distribución de siempre.
 #[gpui_kit::test]
-fn dock_columns_resize_and_are_remembered(cx: &mut TestAppContext) {
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn saved_column_widths_seed_the_default_layout(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -108,29 +111,63 @@ fn dock_columns_resize_and_are_remembered(cx: &mut TestAppContext) {
     for _ in 0..2 {
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
     }
-    let (main, columns) = shell.read_with(cx, |shell, cx| (shell.main().clone(), shell.dock_columns(cx)));
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let width = |cx: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+        f32::from(cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}")).size.width)
+    };
+    let (scenes, controls) = (width(&mut vcx, "panel-Escenas"), width(&mut vcx, "panel-Controles"));
+    assert!((scenes - 260.).abs() <= 2., "{scenes}");
+    assert!((controls - 220.).abs() <= 2., "{controls}");
+    main.update(&mut vcx, |m, _| m.engine.shutdown());
+}
 
-    // Se restauran los anchos guardados: las columnas fijas tal cual y el resto llena la ventana.
-    let sizes: Vec<f32> = columns.read_with(cx, |c, _| c.sizes().iter().map(|w| f32::from(*w)).collect());
-    assert_eq!(sizes.len(), 5);
-    assert_eq!((sizes[0], sizes[4]), (260., 220.), "{sizes:?}");
-    assert!((sizes.iter().sum::<f32>() - (1320. - 8.)).abs() <= 1., "{sizes:?}");
-    assert!((sizes[1] - sizes[2]).abs() <= 1. && (sizes[2] - sizes[3]).abs() <= 1., "{sizes:?}");
-
-    // Arrastrar un divisor guarda los anchos; los mínimos se respetan.
+/// Lo que se mueve se guarda y se restaura al volver a abrir; «Restablecer
+/// paneles» vuelve a la distribución de siempre.
+#[gpui_kit::test]
+fn moved_panels_are_saved_restored_and_reset(cx: &mut TestAppContext) {
+    use super::super::panels::PanelKind;
+    let (handle, shell) = super::open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let groups = |cx: &mut TestAppContext, shell: &Entity<Shell>| {
+        shell.read_with(cx, |s, cx| (s.panel_group(PanelKind::Mixer, cx), s.panel_group(PanelKind::Scenes, cx)))
+    };
+    let (mixer, scenes) = groups(cx, &shell);
+    assert!(mixer.is_some() && mixer != scenes, "cada uno en su sitio");
+    assert!(main.read_with(cx, |m, _| m.config.ui.dock_layout.is_none()), "abrir no guarda nada");
     cx.update_window(handle, |_, window, cx| {
-        columns.update(cx, |c, cx| c.resize_panel(0, px(320.), window, cx));
-    })
-    .unwrap();
-    let saved = main.read_with(cx, |m, _| m.config.ui.dock_columns.clone());
-    assert_eq!(saved[0], 320., "{saved:?}");
-    cx.update_window(handle, |_, window, cx| {
-        columns.update(cx, |c, cx| c.resize_panel(0, px(20.), window, cx));
+        shell.update(cx, |s, cx| s.move_panel_into(PanelKind::Mixer, PanelKind::Scenes, window, cx));
         frame(window, cx);
     })
     .unwrap();
-    let saved = main.read_with(cx, |m, _| m.config.ui.dock_columns.clone());
-    assert_eq!(saved[0], 140., "{saved:?}");
+    let (mixer, scenes) = groups(cx, &shell);
+    assert_eq!(mixer, scenes, "de pestaña junto a escenas");
+    let config = main.read_with(cx, |m, _| m.config.clone());
+    assert!(config.ui.dock_layout.is_some(), "se guarda");
+
+    // Otra ventana con esa configuración: el mezclador sigue junto a escenas.
+    let (again_handle, again) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Shell::new(config.clone(), window, cx))
+            })
+        })
+        .expect("open window");
+    cx.update_window(again_handle, |_, window, cx| frame(window, cx)).unwrap();
+    let (mixer, scenes) = groups(cx, &again);
+    assert!(mixer.is_some());
+    assert_eq!(mixer, scenes, "se restaura");
+    again.update(cx, |s, cx| s.main().update(cx, |m, _| m.engine.shutdown()));
+
+    // Restablecer: cada uno en su sitio y nada guardado.
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |s, cx| s.reset_panels(window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let (mixer, scenes) = groups(cx, &shell);
+    assert!(mixer.is_some() && mixer != scenes);
+    assert!(main.read_with(cx, |m, _| m.config.ui.dock_layout.is_none()));
     main.update(cx, |m, _| m.engine.shutdown());
 }
 

@@ -10,6 +10,7 @@ use super::palette;
 use super::settings;
 use super::chat::Chat;
 use super::live_panel::LivePanel;
+use super::panels::{self, AppPanel, DockArea, DockEvent, DockSkin, PanelGrip, PanelHooks, PanelKind, PreviewSlot};
 use super::meters::{self, Meters};
 use super::twitch::Twitch;
 use super::youtube::YouTube;
@@ -32,10 +33,7 @@ use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::resizable::{
-    ResizablePanel, ResizablePanelEvent, ResizableState, h_resizable, resizable_panel, resize_handle,
-};
-use gpui_kit::base::{InteractiveElementExt as _, ResizeHandleRenderer, ResizeHandleState};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
@@ -2018,9 +2016,18 @@ pub struct Shell {
     /// Vúmetros (~60 Hz): su nivel lo pinta `Shell` encima del panel inferior.
     meters: Entity<Meters>,
     meter_slots: MeterSlots,
+    /// El chat va en el dock; aquí sólo para los tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     chat_panel: Entity<LivePanel>,
-    /// Panel de chat a la derecha del preview (alguna cuenta conectada y panel no oculto).
+    /// Panel de chat a la vista (alguna cuenta conectada y panel no oculto).
     show_chat: bool,
+    /// El hueco de la vista previa en el dock: se pinta encima (ver `panels`).
+    preview_slot: PreviewSlot,
+    /// Dónde empieza la zona de los paneles (coordenadas de la ventana).
+    area_origin: Rc<Cell<Point<Pixels>>>,
+    /// Se está arrastrando un panel: la vista previa se aparta para que se vea
+    /// dónde encajará también encima de ella.
+    panel_drag: bool,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -2037,7 +2044,6 @@ impl Shell {
         let top = cx.new(|cx| TopBar::new(main.clone(), cx));
         let meters = cx.new(|cx| Meters::new(engine.clone(), cx));
         let meter_slots = MeterSlots::default();
-        let dock = cx.new(|cx| Dock::new(main.clone(), meters.clone(), meter_slots.clone(), cx));
         let status = cx.new(|cx| StatusBar::new(main.clone(), cx));
         let preview = cx.new(|cx| PreviewView::new(main.clone(), engine, preview_rx, meters.clone(), cx));
         let focus = cx.focus_handle();
@@ -2062,6 +2068,13 @@ impl Shell {
         channels.update(cx, |c, cx| c.sync(&wanted, cx));
         let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
+        let shell = cx.weak_entity();
+        let preview_slot = PreviewSlot::new(move |cx| {
+            shell.update(cx, |_, cx| cx.notify()).ok();
+        });
+        let dock = cx.new(|cx| {
+            Dock::new(main.clone(), meters.clone(), meter_slots.clone(), chat_panel.clone(), preview_slot.clone(), window, cx)
+        });
         let _subs = vec![
             cx.observe(&main, |this: &mut Self, main, cx| {
                 let show = chat_panel_visible(&main, cx);
@@ -2128,7 +2141,7 @@ impl Shell {
 
         Self {
             close_state: CloseState::Open, main, top, preview, dock, status, meters, meter_slots,
-            chat_panel, show_chat, focus, _subs,
+            chat_panel, show_chat, preview_slot, area_origin: Rc::default(), panel_drag: false, focus, _subs,
         }
     }
 }
@@ -2230,10 +2243,31 @@ impl Shell {
         self.show_chat.then_some(&self.chat_panel)
     }
 
-    /// Estado de las columnas redimensionables del panel inferior.
+    /// El grupo de pestañas en el que está un panel.
     #[cfg(test)]
-    pub fn dock_columns(&self, cx: &App) -> Entity<ResizableState> {
-        self.dock.read(cx).columns.clone()
+    pub fn panel_group(&self, kind: PanelKind, cx: &App) -> Option<gpui_kit::component::dock::NodeId> {
+        use gpui_kit::component::dock::{DockPlacement, PanelId};
+        let dock = self.dock.read(cx);
+        let id = PanelId::from(dock.app_panels[kind as usize].entity_id());
+        dock.area.read(cx).layout(DockPlacement::Center)?.find_panel_node(id)
+    }
+
+    /// Pone el panel `kind` de pestaña junto a `next_to`, como al soltarlo encima.
+    #[cfg(test)]
+    pub fn move_panel_into(&self, kind: PanelKind, next_to: PanelKind, window: &mut Window, cx: &mut App) {
+        use gpui_kit::component::dock::{InsertTarget, PanelId};
+        let node = self.panel_group(next_to, cx).expect("está en el dock");
+        let dock = self.dock.read(cx);
+        let id = PanelId::from(dock.app_panels[kind as usize].entity_id());
+        let area = dock.area.clone();
+        area.update(cx, |area, cx| {
+            area.move_panel(id, InsertTarget::Tabs { node, ix: None, activate: true }, window, cx)
+        });
+    }
+
+    #[cfg(test)]
+    pub fn reset_panels(&self, window: &mut Window, cx: &mut App) {
+        self.dock.update(cx, |dock, cx| dock.reset_layout(window, cx));
     }
 
     /// Veces que se han construido el panel inferior y la barra de estado.
@@ -2280,31 +2314,29 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.close_state == CloseState::Stopping {
             return v_flex().size_full().bg(cx.theme().background).items_center().justify_center()
                 .child(tr("Cerrando Super Stream…", "Closing Super Stream…")).into_any_element();
         }
         let main = &self.main;
         let top_style = StyleRefinement::default().w_full().h(px(TOP_HEIGHT)).flex_none();
-        let dock_height = clamp_dock_height(main.read(cx).config.ui.dock_height, window.viewport_size().height.into());
+        if self.panel_drag && !cx.has_active_drag() {
+            self.panel_drag = false;
+        }
+        // La vista previa, en su hueco del dock (relativo a la zona de los paneles).
+        let origin = self.area_origin.get();
+        let preview_rect = self.preview_slot.get().filter(|_| !self.panel_drag).map(|b| (b.origin - origin, b.size));
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .key_context("SuperStream")
             .track_focus(&self.focus)
-            // Arrastre del borde superior del panel inferior: cambia su altura.
-            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DockResize>, _, cx| {
-                let bottom: f32 = ev.bounds.bottom().into();
-                let wanted = bottom - f32::from(ev.event.position.y) - STATUS_HEIGHT;
-                let height = clamp_dock_height(wanted.max(DOCK_MIN_HEIGHT), ev.bounds.size.height.into()).round();
-                this.main.update(cx, |m, _| {
-                    if m.config.ui.dock_height != height {
-                        m.config.ui.dock_height = height;
-                        m.dirty = true;
-                    }
-                });
-                cx.notify();
+            .on_drag_move(cx.listener(|this, _: &DragMoveEvent<panels::DragPanel>, _, cx| {
+                if !this.panel_drag {
+                    this.panel_drag = true;
+                    cx.notify();
+                }
             }))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
                 let m = ev.modifiers;
@@ -2338,6 +2370,9 @@ impl Render for Shell {
                 window.push_notification(Notification::info(detail).title(title), cx);
             }))
             .on_action(on(main, |m, _: &ToggleChatPanel, _, cx| m.toggle_chat_panel(cx)))
+            .on_action(cx.listener(|this, _: &super::ResetPanels, window, cx| {
+                this.dock.update(cx, |dock, cx| dock.reset_layout(window, cx));
+            }))
             .on_action(on(main, |m, _: &ChatZoomIn, _, cx| m.zoom_chat(1, cx)))
             .on_action(on(main, |m, _: &ChatZoomOut, _, cx| m.zoom_chat(-1, cx)))
             .on_action(on(main, |m, _: &NudgeLeft, _, cx| m.nudge(-1., 0., cx)))
@@ -2356,33 +2391,19 @@ impl Render for Shell {
             .child(AnyView::from(self.top.clone()).cached(top_style))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
+                    .relative()
                     .flex_1()
                     .min_h(px(PREVIEW_MIN_HEIGHT))
                     .w_full()
-                    .child(self.preview.clone())
-                    // Cacheado: si no, se volvería a construir con cada frame del preview.
-                    .when(self.show_chat, |el| {
-                        let style = StyleRefinement::default()
-                            .w(px(super::live_panel::PANEL_WIDTH))
-                            .flex_none()
-                            .h_full()
-                            .min_h_0();
-                        el.child(AnyView::from(self.chat_panel.clone()).cached(style))
-                    }),
-            )
-            .child(
-                v_flex()
-                    .relative()
-                    .flex_none()
-                    .w_full()
-                    .h(px(dock_height + STATUS_HEIGHT))
-                    .child(AnyView::from(self.dock.clone()).cached(StyleRefinement::default().w_full().h(px(dock_height))))
-                    .child(
-                        AnyView::from(self.status.clone())
-                            .cached(StyleRefinement::default().w_full().flex_none().h(px(STATUS_HEIGHT))),
-                    )
+                    .on_prepaint({
+                        let origin = self.area_origin.clone();
+                        move |bounds, _, _| origin.set(bounds.origin)
+                    })
+                    // Cacheado: ni los frames del preview ni los vúmetros rehacen los paneles.
+                    .child(AnyView::from(self.dock.clone()).cached(StyleRefinement::default().size_full()))
+                    .when_some(preview_rect, |el, (at, size)| {
+                        el.child(div().absolute().flex().left(at.x).top(at.y).w(size.width).h(size.height).child(self.preview.clone()))
+                    })
                     // El nivel de los vúmetros, encima de sus pistas (ver `MeterSlots`).
                     .child({
                         let slots = self.meter_slots.clone();
@@ -2407,20 +2428,11 @@ impl Render for Shell {
                         .top_0()
                         .left_0()
                         .size_full()
-                    })
-                    .child(
-                        resize_handle::<DockResize, DockResize>("dock-height", Axis::Vertical)
-                            .with_appearance(divider_handle())
-                            .on_drag(DockResize, |drag, _, _, cx| {
-                                cx.stop_propagation();
-                                cx.new(|_| drag.clone())
-                            })
-                            // Doble clic: vuelve a la altura por defecto.
-                            .on_double_click(on(main, |m, _: &ClickEvent, _, cx| {
-                                m.config.ui.dock_height = 0.;
-                                m.settings_changed(cx);
-                            })),
-                    ),
+                    }),
+            )
+            .child(
+                AnyView::from(self.status.clone())
+                    .cached(StyleRefinement::default().w_full().flex_none().h(px(STATUS_HEIGHT))),
             )
             .into_any_element()
     }
@@ -2453,16 +2465,6 @@ impl Render for DraggedSource {
             .opacity(0.92)
             .child(self.icon.clone().small().text_color(theme.muted_foreground))
             .child(div().min_w_0().truncate().text_sm().text_color(theme.foreground).child(self.name.clone()))
-    }
-}
-
-/// Carga del arrastre que cambia la altura del panel inferior.
-#[derive(Clone)]
-struct DockResize;
-
-impl Render for DockResize {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Empty
     }
 }
 
@@ -3088,9 +3090,15 @@ impl Render for PreviewView {
 
 struct Dock {
     main: Entity<MainView>,
-    columns: Entity<ResizableState>,
-    /// Cada columna es una vista cacheada propia (ver `DockColumn`).
+    /// Todos los paneles de la ventana, que se arrastran a donde se quiera.
+    area: Entity<DockArea>,
+    /// Los paneles del dock, en el orden de `PanelKind::ALL`.
+    app_panels: [Entity<AppPanel>; 7],
+    /// Escenas, fuentes, mezclador, destinos y controles: cada uno es una vista
+    /// cacheada propia (ver `DockColumn`).
     panels: [Entity<DockColumn>; 5],
+    /// La distribución que hay guardada: sólo se vuelve a guardar si cambia.
+    saved_layout: Option<serde_json::Value>,
     meters: Entity<Meters>,
     /// Dónde quedó cada barra de los vúmetros (ver `paint_meter_levels`).
     meter_slots: MeterSlots,
@@ -3109,7 +3117,7 @@ struct Dock {
     /// Veces que se ha construido (para comprobar qué se repinta).
     #[cfg(test)]
     renders: usize,
-    _subs: [Subscription; 4],
+    _subs: Vec<Subscription>,
 }
 
 /// Qué muestra cada columna del panel inferior.
@@ -3136,6 +3144,8 @@ struct DockColumn {
     dock: WeakEntity<Dock>,
     main: Entity<MainView>,
     panel: DockPanel,
+    /// Para arrastrarla desde su cabecera a otro sitio de la ventana.
+    grip: Option<PanelGrip>,
     #[cfg(test)]
     renders: usize,
     _subs: Vec<Subscription>,
@@ -3157,6 +3167,7 @@ impl DockColumn {
             dock,
             main,
             panel,
+            grip: None,
             #[cfg(test)]
             renders: 0,
             _subs,
@@ -3172,6 +3183,7 @@ impl Render for DockColumn {
         }
         let root = v_flex().size_full();
         let Some(dock) = self.dock.upgrade() else { return root };
+        let grip = self.grip.clone();
         let main = self.main.clone();
         let d = dock.read(cx);
         let m = main.read(cx);
@@ -3191,8 +3203,8 @@ impl Render for DockColumn {
                 d.controls_panel(m, hold, self.dock.clone(), cx)
             }
         };
-        // Como raíz de una vista cacheada, ocupa todo el hueco de su columna.
-        root.child(content)
+        // Como raíz de una vista cacheada, ocupa todo el hueco de su panel.
+        root.child(panel_frame(content, grip.as_ref(), cx))
     }
 }
 
@@ -3327,12 +3339,62 @@ const COLUMNS: [Column; 5] = [
 const COLUMN_GAP: f32 = 8.;
 
 impl Dock {
-    fn new(main: Entity<MainView>, meters: Entity<Meters>, meter_slots: MeterSlots, cx: &mut Context<Self>) -> Self {
-        let columns = cx.new(|_| ResizableState::default());
+    fn new(
+        main: Entity<MainView>,
+        meters: Entity<Meters>,
+        meter_slots: MeterSlots,
+        chat: Entity<LivePanel>,
+        preview: PreviewSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let dock = cx.weak_entity();
         let panels = DockPanel::ALL.map(|panel| cx.new(|cx| DockColumn::new(dock.clone(), main.clone(), panel, cx)));
-        let _subs = [
-            // Los anchos guardados de las columnas.
+        let (area, _) = DockSkin::dock_area("superstream-panels", Some(panels::LAYOUT_VERSION), window, cx);
+        let app_panels = PanelKind::ALL.map(|kind| match kind {
+            PanelKind::Preview => cx.new(|cx| AppPanel::preview(preview.clone(), cx)),
+            PanelKind::Chat => {
+                let visible = main.clone();
+                let grip = chat.downgrade();
+                let hooks = PanelHooks {
+                    visible: Some(Rc::new(move |cx: &App| chat_panel_visible(&visible, cx))),
+                    grip: Some(Rc::new(move |g, cx: &mut App| {
+                        grip.update(cx, |chat, cx| chat.set_grip(g, cx)).ok();
+                    })),
+                    ..PanelHooks::default()
+                };
+                cx.new(|cx| AppPanel::new(kind, chat.clone().into(), hooks, cx))
+            }
+            _ => {
+                let column = panels[kind as usize - 1].clone();
+                let grip = column.downgrade();
+                let slots = meter_slots.clone();
+                let hooks = PanelHooks {
+                    // Sin mezclador a la vista, sus vúmetros no se pintan encima de otro panel.
+                    shown: (kind == PanelKind::Mixer).then(|| {
+                        Rc::new(move |shown: bool, _: &mut App| {
+                            if !shown {
+                                *slots.borrow_mut() = [None; meters::BARS];
+                            }
+                        }) as Rc<dyn Fn(bool, &mut App)>
+                    }),
+                    grip: Some(Rc::new(move |g, cx: &mut App| {
+                        grip.update(cx, |column, cx| {
+                            column.grip = Some(g);
+                            cx.notify();
+                        })
+                        .ok();
+                    })),
+                    ..PanelHooks::default()
+                };
+                cx.new(|cx| AppPanel::new(kind, column.into(), hooks, cx))
+            }
+        });
+        let default = Self::default_layout(&main, &app_panels, window, cx);
+        let saved = main.read(cx).config.ui.dock_layout.clone();
+        panels::restore(&area, &app_panels, saved.as_ref(), default, window, cx);
+        let saved_layout = panels::dump(&area, cx);
+        let _subs = vec![
             cx.observe(&main, |_, _, cx| cx.notify()),
             // De los vúmetros, el mezclador sólo muestra si hay señal; el nivel lo pinta `Shell`.
             cx.observe(&meters, |this: &mut Self, meters, cx| {
@@ -3343,22 +3405,19 @@ impl Dock {
                     this.notify_panel(DockPanel::Mixer, cx);
                 }
             }),
-            cx.observe(&columns, |_, _, cx| cx.notify()),
-            // Recuerda los anchos al soltar un divisor.
-            cx.subscribe(&columns, |this: &mut Self, columns, _: &ResizablePanelEvent, cx| {
-                let sizes: Vec<f32> = columns.read(cx).sizes().iter().map(|w| f32::from(*w).round()).collect();
-                this.main.update(cx, |m, cx| {
-                    if sizes.len() == COLUMNS.len() && m.config.ui.dock_columns != sizes {
-                        m.config.ui.dock_columns = sizes;
-                        m.settings_changed(cx);
-                    }
-                });
+            // Guarda la distribución al mover o redimensionar un panel.
+            cx.subscribe(&area, |this: &mut Self, area, event: &DockEvent, cx| {
+                if matches!(event, DockEvent::LayoutChanged) {
+                    this.layout_changed(&area, cx);
+                }
             }),
         ];
         Self {
             main,
-            columns,
+            area,
+            app_panels,
             panels,
+            saved_layout,
             meters,
             meter_slots,
             live: (false, false, false, [None; crate::engine::MAX_SOURCE_METERS], false),
@@ -3370,6 +3429,51 @@ impl Dock {
             renders: 0,
             _subs,
         }
+    }
+
+    /// La distribución de siempre, con los anchos y el alto que se usaban antes
+    /// de poder mover los paneles.
+    fn default_layout(
+        main: &Entity<MainView>,
+        app_panels: &[Entity<AppPanel>; 7],
+        window: &Window,
+        cx: &App,
+    ) -> gpui_kit::component::dock::DockLayout {
+        let ui = &main.read(cx).config.ui;
+        let available = f32::from(window.viewport_size().width) - COLUMN_GAP;
+        let sizes = panels::DefaultSizes {
+            columns: Self::initial_widths(&ui.dock_columns, available),
+            bottom: clamp_dock_height(ui.dock_height, window.viewport_size().height.into()) + COLUMN_GAP,
+            chat: super::live_panel::PANEL_WIDTH,
+        };
+        panels::default_layout(app_panels, &sizes, cx)
+    }
+
+    /// Vuelve a la distribución de siempre (menú Emisión → Restablecer paneles).
+    fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.main.update(cx, |m, _| {
+            m.config.ui.dock_layout = None;
+            m.config.ui.dock_columns.clear();
+            m.config.ui.dock_height = 0.;
+            m.dirty = true;
+        });
+        let default = Self::default_layout(&self.main, &self.app_panels, window, cx);
+        self.area.update(cx, |area, cx| area.set_center(default, window, cx));
+        // La de siempre no se guarda: se rehace al arrancar.
+        self.saved_layout = panels::dump(&self.area, cx);
+        cx.notify();
+    }
+
+    fn layout_changed(&mut self, area: &Entity<DockArea>, cx: &mut Context<Self>) {
+        let Some(layout) = panels::dump(area, cx) else { return };
+        if self.saved_layout.as_ref() != Some(&layout) {
+            self.saved_layout = Some(layout.clone());
+            self.main.update(cx, |m, _| {
+                m.config.ui.dock_layout = Some(layout);
+                m.dirty = true;
+            });
+        }
+        cx.notify();
     }
 
     /// La columna `panel` muestra estado del propio panel (atajos, botón de emisión…).
@@ -3440,74 +3544,59 @@ impl Dock {
     }
 }
 
-/// Divisor (entre columnas o sobre el panel inferior): una línea fina en
-/// reposo y una barra de acento al pasar por encima o arrastrar.
-fn divider_handle() -> ResizeHandleRenderer {
-    Rc::new(|handle, _, cx| {
-        let (length, opacity) = match handle.state() {
-            ResizeHandleState::Idle => (0., 0.),
-            ResizeHandleState::Hovered => (36., 0.55),
-            ResizeHandleState::Pressed => (52., 0.85),
-            ResizeHandleState::Dragging => (72., 1.),
-        };
-        // Vertical: el tirador cambia alturas, así que la línea es horizontal.
-        let horizontal = handle.axis() == Axis::Vertical;
-        let line = div().flex_none().flex().bg(cx.theme().border.opacity(0.6));
-        let line = if horizontal { line.h(px(1.)).w_full().justify_center() } else { line.w(px(1.)).h_full().items_center() };
-        Some(
-            line.when(length > 0., |line| {
-                let bar = div().flex_none().rounded_full().bg(palette::accent()).opacity(opacity);
-                line.child(if horizontal {
-                    bar.h(px(3.)).mt(px(-1.)).w(px(length))
-                } else {
-                    bar.w(px(3.)).ml(px(-1.)).h(px(length))
-                })
-            })
-            .into_any_element(),
-        )
-    })
-}
-
-fn column(ix: usize, width: Option<f32>, content: Div) -> ResizablePanel {
-    let c = &COLUMNS[ix];
-    resizable_panel()
-        .px(px(COLUMN_GAP / 2.))
-        .size_range(px(c.min)..px(c.max))
-        .when_some(width, |panel, w| panel.size(px(w)))
-        .when(c.fixed, |panel| panel.fixed())
-        .child(content.flex_1())
-}
-
 /// `title` y `title_en`: el título en español y en inglés. El selector de los
 /// tests usa siempre el español.
+/// Lo que muestra un panel: su título, los botones de su cabecera y el cuerpo.
+struct PanelContent {
+    title: &'static str,
+    title_en: &'static str,
+    actions: AnyElement,
+    body: AnyElement,
+}
+
 fn panel(
     title: &'static str,
     title_en: &'static str,
     actions: impl IntoElement,
     body: impl IntoElement,
-    cx: &App,
-) -> Div {
+    _cx: &App,
+) -> PanelContent {
+    PanelContent { title, title_en, actions: actions.into_any_element(), body: body.into_any_element() }
+}
+
+/// Un panel con su cabecera, que es también por donde se arrastra a otro sitio.
+fn panel_frame(content: PanelContent, grip: Option<&PanelGrip>, cx: &App) -> Div {
     let theme = cx.theme();
-    v_flex()
-        // El selector sólo existe para comprobar en los tests que ocupa toda su columna.
-        .debug_selector(move || format!("panel-{title}"))
+    let PanelContent { title, title_en, actions, body } = content;
+    let label = div()
+        .id(SharedString::from(format!("panel-grip-{title}")))
+        .flex_1()
+        .min_w_0()
         .h_full()
+        .flex()
+        .items_center()
+        .text_xs()
+        .font_semibold()
+        .text_color(theme.muted_foreground)
+        .when(grip.is_some(), |el| el.cursor_grab())
+        .child(tr(title, title_en).to_uppercase());
+    v_flex()
+        // El selector sólo existe para comprobar en los tests que ocupa todo su hueco.
+        .debug_selector(move || format!("panel-{title}"))
+        .size_full()
         .min_w_0()
         .overflow_hidden()
+        .px(px(COLUMN_GAP / 2.))
+        .pt_1()
         .child(
             h_flex()
                 .flex_none()
                 .h(px(28.))
                 .pl_3()
                 .pr_1()
+                .gap_2()
                 .justify_between()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.muted_foreground)
-                        .child(tr(title, title_en).to_uppercase()),
-                )
+                .child(panels::grip(label, grip, cx))
                 .child(actions),
         )
         .child(div().flex_1().min_h_0().child(body))
@@ -3716,7 +3805,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
 }
 
 impl Dock {
-    fn scenes_panel(&self, m: &MainView, cx: &App) -> Div {
+    fn scenes_panel(&self, m: &MainView, cx: &App) -> PanelContent {
         let main = &self.main;
         let theme = cx.theme();
         let overlay = m.editing_overlay;
@@ -3820,7 +3909,7 @@ impl Dock {
         panel("Escenas", "Scenes", actions, body, cx)
     }
 
-    fn sources_panel(&self, m: &MainView, cx: &App) -> Div {
+    fn sources_panel(&self, m: &MainView, cx: &App) -> PanelContent {
         let main = &self.main;
         let theme = cx.theme();
         let has_selection = m.selected.is_some();
@@ -4412,7 +4501,7 @@ impl Dock {
             })
     }
 
-    fn mixer_panel(&self, m: &MainView, cx: &App) -> Div {
+    fn mixer_panel(&self, m: &MainView, cx: &App) -> PanelContent {
         let theme = cx.theme();
         let vertical = m.config.ui.mixer_vertical;
         let channels = self.mixer_channels(m, cx);
@@ -4596,7 +4685,7 @@ impl Dock {
             )
     }
 
-    fn destinations_panel(&self, m: &MainView, cx: &App) -> Div {
+    fn destinations_panel(&self, m: &MainView, cx: &App) -> PanelContent {
         let main = &self.main;
         let actions = h_flex()
             .child(
@@ -4614,7 +4703,7 @@ impl Dock {
     }
 
     /// `hold`: fracción rellena del botón de emisión, que se mantiene pulsado.
-    fn controls_panel(&self, m: &MainView, hold: f32, dock: WeakEntity<Dock>, cx: &App) -> Div {
+    fn controls_panel(&self, m: &MainView, hold: f32, dock: WeakEntity<Dock>, cx: &App) -> PanelContent {
         let main = &self.main;
         let theme = cx.theme();
         let streaming = m.stats.streaming;
@@ -5007,36 +5096,13 @@ fn fps_status(main: &Entity<MainView>, cx: &App) -> Div {
 }
 
 impl Render for Dock {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.renders += 1;
         }
-        let main = self.main.clone();
-        let m = main.read(cx);
-        let cx: &App = cx;
-        // Sólo cuentan hasta que la columna tiene tamaño propio (primer frame).
-        let available = f32::from(window.viewport_size().width) - COLUMN_GAP;
-        let widths = Self::initial_widths(&m.config.ui.dock_columns, available);
-        v_flex().size_full().child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .px(px(COLUMN_GAP / 2.))
-                .py_2()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .child(
-                    h_resizable("dock-columns")
-                        .with_state(&self.columns)
-                        .with_handle_appearance(divider_handle())
-                        .children(self.panels.iter().enumerate().map(|(ix, panel)| {
-                            let view = AnyView::from(panel.clone()).cached(StyleRefinement::default().size_full());
-                            column(ix, widths[ix], v_flex().size_full().child(view))
-                        })),
-                ),
-        )
+        // Como raíz de una vista cacheada, ocupa todo su hueco.
+        div().size_full().child(self.area.clone())
     }
 }
 

@@ -101,6 +101,8 @@ pub struct LivePanel {
     /// Idioma de los textos de ejemplo de los campos (`true`: inglés). Se
     /// rehacen al pintar si ha cambiado.
     placeholders_english: bool,
+    /// Para arrastrar el panel desde su cabecera a otro sitio de la ventana.
+    grip: Option<super::panels::PanelGrip>,
     /// Veces que se ha construido (para comprobar qué se repinta).
     #[cfg(test)]
     renders: usize,
@@ -177,12 +179,19 @@ impl LivePanel {
             suggestion_ix: 0,
             suggestions_dismissed: false,
             placeholders_english: crate::i18n::is_english(),
+            grip: None,
             #[cfg(test)]
             renders: 0,
             _subs,
         };
         this.sync_form(&twitch, window, cx);
         this
+    }
+
+    /// El panel ha entrado en un grupo del dock: desde ahora se arrastra por su cabecera.
+    pub fn set_grip(&mut self, grip: super::panels::PanelGrip, cx: &mut Context<Self>) {
+        self.grip = Some(grip);
+        cx.notify();
     }
 
     /// Rellena el formulario cuando llega información del canal nueva.
@@ -1031,7 +1040,21 @@ impl Render for LivePanel {
             .gap_3()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().flex_1().min_w_0().text_sm().font_semibold().child("Chat"))
+            .child(super::panels::grip(
+                div()
+                    .id("chat-grip")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .text_sm()
+                    .font_semibold()
+                    .when(self.grip.is_some(), |el| el.cursor_grab())
+                    .child("Chat"),
+                self.grip.as_ref(),
+                cx,
+            ))
             .when(twitch_on, |el| el.child(platform(Platform::Twitch, twitch_dot)))
             .when(youtube_on, |el| el.child(platform(Platform::YouTube, youtube_dot)))
             .when(kick_on, |el| el.child(platform(Platform::Kick, theme.muted_foreground)))

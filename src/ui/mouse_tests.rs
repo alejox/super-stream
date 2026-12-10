@@ -312,8 +312,11 @@ fn choosing_the_microphone_from_the_mixer(cx: &mut TestAppContext) {
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
+/// Arrastrar un panel por su cabecera hasta otro lo deja de pestaña suya.
 #[gpui_kit::test]
-fn dragging_the_dock_edge_changes_its_height(cx: &mut TestAppContext) {
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn dragging_a_panel_header_docks_it_elsewhere(cx: &mut TestAppContext) {
+    use super::panels::PanelKind;
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
@@ -337,40 +340,27 @@ fn dragging_the_dock_edge_changes_its_height(cx: &mut TestAppContext) {
             let _ = window.draw(cx);
         })
     };
-    let height = |cx: &mut VisualTestContext| main.read_with(cx, |m, _| m.config.ui.dock_height);
     draw(&mut cx);
-    let window_h = cx.update(|window, _| f32::from(window.viewport_size().height));
+    draw(&mut cx);
+    let group = |cx: &mut VisualTestContext, kind| shell.read_with(cx, |s, cx| s.panel_group(kind, cx));
+    assert_ne!(group(&mut cx, PanelKind::Mixer), group(&mut cx, PanelKind::Scenes));
+    let from = cx.debug_bounds("panel-grip-Mezclador de audio").expect("cabecera del mezclador");
+    let to = cx.debug_bounds("panel-Escenas").expect("panel de escenas");
     let none = Modifiers::default();
-    // Borde superior del panel inferior: 268 px de paneles + 28 de barra de estado.
-    let drag = |cx: &mut VisualTestContext, from: f32, to: f32| {
-        let x = px(600.);
-        cx.simulate_mouse_down(point(x, px(from)), MouseButton::Left, none);
-        cx.simulate_mouse_move(point(x, px(from - 4.)), Some(MouseButton::Left), none);
-        cx.simulate_mouse_move(point(x, px(to)), Some(MouseButton::Left), none);
-        cx.simulate_mouse_up(point(x, px(to)), MouseButton::Left, none);
-        draw(cx);
-    };
-    let edge = window_h - 268. - 28.;
-
-    // Subir el borde 100 px agranda el panel 100 px.
-    drag(&mut cx, edge, edge - 100.);
-    assert_eq!(height(&mut cx), 368.);
-
-    // No baja del mínimo.
-    drag(&mut cx, edge - 100., window_h - 10.);
-    assert_eq!(height(&mut cx), 160.);
-
-    // Ni deja el preview sin sitio.
-    drag(&mut cx, window_h - 160. - 28., 0.);
-    assert_eq!(height(&mut cx), window_h - 40. - 28. - 140.);
-
-    // Doble clic: altura por defecto.
-    let edge = point(px(600.), px(140. + 40.));
-    cx.simulate_event(gpui_kit::MouseDownEvent { position: edge, button: MouseButton::Left, modifiers: none, click_count: 1, first_mouse: false });
-    cx.simulate_event(gpui_kit::MouseUpEvent { position: edge, button: MouseButton::Left, modifiers: none, click_count: 1 });
-    cx.simulate_event(gpui_kit::MouseDownEvent { position: edge, button: MouseButton::Left, modifiers: none, click_count: 2, first_mouse: false });
-    cx.simulate_event(gpui_kit::MouseUpEvent { position: edge, button: MouseButton::Left, modifiers: none, click_count: 2 });
-    assert_eq!(height(&mut cx), 0.);
+    let start = from.center();
+    cx.simulate_mouse_down(start, MouseButton::Left, none);
+    cx.simulate_mouse_move(point(start.x + px(8.), start.y), Some(MouseButton::Left), none);
+    draw(&mut cx);
+    // En medio del panel de escenas: encaja como pestaña suya.
+    let target = to.center();
+    cx.simulate_mouse_move(target, Some(MouseButton::Left), none);
+    draw(&mut cx);
+    cx.simulate_mouse_move(point(target.x + px(1.), target.y), Some(MouseButton::Left), none);
+    draw(&mut cx);
+    cx.simulate_mouse_up(target, MouseButton::Left, none);
+    draw(&mut cx);
+    assert_eq!(group(&mut cx, PanelKind::Mixer), group(&mut cx, PanelKind::Scenes), "el mezclador, junto a escenas");
+    assert!(main.read_with(&cx, |m, _| m.config.ui.dock_layout.is_some()), "la distribución se guarda");
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
