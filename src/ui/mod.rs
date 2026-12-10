@@ -40,6 +40,7 @@ pub enum AppIcon {
     Monitor,
     Window,
     Camera,
+    CaptureCard,
     Image,
     Type,
     Lock,
@@ -79,6 +80,7 @@ impl AppIcon {
             AppIcon::Monitor => "superstream/monitor.svg",
             AppIcon::Window => "superstream/window.svg",
             AppIcon::Camera => "superstream/camera.svg",
+            AppIcon::CaptureCard => "superstream/hdmi-port.svg",
             AppIcon::Image => "superstream/image.svg",
             AppIcon::Type => "superstream/type.svg",
             AppIcon::Lock => "superstream/lock.svg",
@@ -129,7 +131,7 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
     "monitor", "window", "camera", "image", "type", "lock", "unlock", "volume", "volume-off", "mic-off",
     "radio", "record", "pencil", "layers", "timer", "play", "pause", "rotate-ccw",
     "film", "message-square", "messages-square", "send", "log-in", "wrench", "badge-check", "monitor-up", "blend", "smartphone",
-    "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch",
+    "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch", "hdmi-port",
 ];
 
 /// Logos oficiales a color (Simple Icons, CC0). Se pintan con `img()`, que

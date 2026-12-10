@@ -554,6 +554,8 @@ pub fn request_permission(video: bool, then: impl Fn(bool) + Send + 'static) {
 pub struct Device {
     pub id: String,
     pub name: String,
+    /// Conectado por USB (capturadoras HDMI, webcams externas), no integrado.
+    pub external: bool,
 }
 
 fn describe(device: &AVCaptureDevice) -> Option<Device> {
@@ -562,7 +564,8 @@ fn describe(device: &AVCaptureDevice) -> Option<Device> {
     unsafe {
         let id: Option<Retained<NSString>> = msg_send![device, uniqueID];
         let name: Option<Retained<NSString>> = msg_send![device, localizedName];
-        Some(Device { id: id?.to_string(), name: name.map(|n| n.to_string()).unwrap_or_default() })
+        let external = &*device.deviceType() == AVCaptureDeviceTypeExternal;
+        Some(Device { id: id?.to_string(), name: name.map(|n| n.to_string()).unwrap_or_default(), external })
     }
 }
 

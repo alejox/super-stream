@@ -32,6 +32,9 @@ pub enum NewSource {
     Display,
     Window,
     Camera,
+    /// Capturadora (HDMI/USB) o cámara, con resolución y fps a elegir: el
+    /// «Dispositivo de captura de vídeo» de OBS.
+    CaptureDevice,
     Image,
     Video,
     Text,
@@ -138,8 +141,8 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             })
             .detach();
         }
-        NewSource::Display | NewSource::Window | NewSource::Camera => {
-            if kind != NewSource::Camera && !devices::screen_permission() {
+        NewSource::Display | NewSource::Window | NewSource::Camera | NewSource::CaptureDevice => {
+            if matches!(kind, NewSource::Display | NewSource::Window) && !devices::screen_permission() {
                 devices::request_screen_permission();
                 window.push_notification(
                     Notification::warning(tr(
@@ -262,21 +265,42 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                 })
                 .collect(),
         ),
-        _ => (
-            tr("Cámara", "Camera"),
-            tr("No se encontró ninguna cámara.", "No camera found."),
-            found
-                .cameras
-                .iter()
-                .map(|c| Choice {
-                    title: c.name.clone(),
-                    detail: tr("Dispositivo de vídeo", "Video device").into(),
-                    name: c.name.clone(),
-                    kind: SourceKind::Camera { device_id: c.id.clone(), mode: CameraMode::default() },
-                })
-                .collect(),
-        ),
+        _ => {
+            let capture = kind == NewSource::CaptureDevice;
+            let mut cameras = found.cameras.clone();
+            // Las capturadoras (USB) primero.
+            if capture {
+                cameras.sort_by_key(|c| !c.external);
+            }
+            (
+                if capture { tr("Dispositivo de captura de vídeo", "Video capture device") } else { tr("Cámara", "Camera") },
+                if capture {
+                    tr(
+                        "No se encontró ningún dispositivo de vídeo. Conecta la capturadora por USB y vuelve a intentarlo.",
+                        "No video device found. Plug the capture card in over USB and try again.",
+                    )
+                } else {
+                    tr("No se encontró ninguna cámara.", "No camera found.")
+                },
+                cameras
+                    .iter()
+                    .map(|c| Choice {
+                        title: c.name.clone(),
+                        detail: if c.external {
+                            tr("Externo (USB): capturadora o webcam", "External (USB): capture card or webcam").into()
+                        } else {
+                            tr("Cámara integrada", "Built-in camera").into()
+                        },
+                        name: c.name.clone(),
+                        kind: SourceKind::Camera { device_id: c.id.clone(), mode: CameraMode::default() },
+                    })
+                    .collect(),
+            )
+        }
     };
+    // Una capturadora ocupa el lienzo entero y abre sus propiedades para elegir
+    // resolución y fps, como en OBS.
+    let capture = kind == NewSource::CaptureDevice;
     // Con una sola opción no hace falta preguntar.
     if kind == NewSource::Display && choices.len() == 1 {
         let Some(choice) = choices.into_iter().next() else { return };
@@ -298,15 +322,18 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                 .hover(|s| s.bg(palette::row_hover()))
                 .on_click(move |_, window, cx| {
                     let choice = choice2.clone();
-                    main.update(cx, |m, cx| {
-                        let fit = !matches!(choice.kind, SourceKind::Camera { .. });
+                    let added = main.update(cx, |m, cx| {
+                        let fit = capture || !matches!(choice.kind, SourceKind::Camera { .. });
                         let id = m.add_source(choice.name, choice.kind, cx);
                         if fit {
                             m.fit_to_canvas(id, cx);
                         }
-                    })
-                    .ok();
+                        id
+                    });
                     window.close_dialog(cx);
+                    if capture && let Ok(id) = added {
+                        main.update(cx, |m, cx| edit_source(m, id, window, cx)).ok();
+                    }
                 })
                 .child(div().text_sm().truncate().child(choice.title.clone()))
                 .child(div().text_xs().truncate().text_color(theme.muted_foreground).child(choice.detail.clone()))

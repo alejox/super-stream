@@ -319,6 +319,8 @@ pub struct WindowInfo {
 pub struct DeviceInfo {
     pub id: String,
     pub name: String,
+    /// Externo (USB): capturadoras HDMI y webcams externas.
+    pub external: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -388,7 +390,7 @@ pub fn main_display_id() -> u32 {
 }
 
 fn to_info(device: platform::capture::Device) -> DeviceInfo {
-    DeviceInfo { id: device.id, name: device.name }
+    DeviceInfo { id: device.id, name: device.name, external: device.external }
 }
 
 pub fn list_cameras() -> Vec<DeviceInfo> {
