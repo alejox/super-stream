@@ -4,7 +4,7 @@
 use super::chat::{self as combined, Badge, BadgeKey, Chat, Line};
 use super::main_view::MainView;
 use super::{AppIcon, palette};
-use crate::config::{Destination, Platform, TwitchAccount, TwitchAlertEvent};
+use crate::config::{Platform, TwitchAccount, TwitchAlertEvent};
 use crate::i18n::tr;
 use crate::twitch::chat::{ChatEvent, ChatMessage, ChatStatus, NoticeKind};
 use crate::twitch::commands::{self, Command};
@@ -1133,24 +1133,7 @@ pub(super) fn to_message(m: ChatMessage) -> combined::Message {
 
 /// Pone la clave en el destino Twitch (lo crea si no existe). Tras iniciar sesión, además lo activa.
 fn apply_stream_key(m: &mut MainView, key: String, enable: bool) -> bool {
-    let primary = m.config.primary_destination(Platform::Twitch).map(|d| d.id);
-    let ix = match m.config.destinations.iter().position(|d| Some(d.id) == primary) {
-        Some(ix) => ix,
-        None => {
-            m.config.destinations.push(Destination::new(Platform::Twitch));
-            m.config.destinations.len() - 1
-        }
-    };
-    let dest = &mut m.config.destinations[ix];
-    let changed = dest.key != key || (enable && !dest.enabled);
-    if dest.server.trim().is_empty() {
-        dest.server = Platform::Twitch.default_server().into();
-    }
-    dest.key = key;
-    if enable {
-        dest.enabled = true;
-    }
-    changed
+    m.config.apply_twitch_key(key, enable)
 }
 
 // =====================================================================

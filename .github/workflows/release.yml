@@ -91,6 +91,10 @@ jobs:
           key: windows
 
       - name: Build
+        env:
+          SUPERSTREAM_TWITCH_CLIENT_ID: ${{ secrets.SUPERSTREAM_TWITCH_CLIENT_ID }}
+          SUPERSTREAM_YOUTUBE_CLIENT_ID: ${{ secrets.SUPERSTREAM_YOUTUBE_CLIENT_ID }}
+          SUPERSTREAM_YOUTUBE_CLIENT_SECRET: ${{ secrets.SUPERSTREAM_YOUTUBE_CLIENT_SECRET }}
         run: cargo build --release -p superstream-windows
 
       - name: Package and attach to the release

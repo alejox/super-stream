@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use superstream_core::output::DestState;
 
+mod accounts;
+
 const TOP_HEIGHT: f32 = 40.;
 const STATUS_HEIGHT: f32 = 28.;
 const DOCK_HEIGHT: f32 = 268.;
@@ -56,6 +58,7 @@ pub struct Shell {
     system_volume: Entity<SliderState>,
     focus: FocusHandle,
     selected_source: Option<u64>,
+    accounts: accounts::Accounts,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -83,7 +86,7 @@ impl Shell {
             }
         })
         .detach();
-        Self {
+        let mut this = Self {
             config,
             engine,
             stats: Stats::default(),
@@ -94,8 +97,11 @@ impl Shell {
             system_volume,
             focus: cx.focus_handle(),
             selected_source: None,
+            accounts: accounts::Accounts::default(),
             _subscriptions: subscriptions,
-        }
+        };
+        this.resume_accounts(cx);
+        this
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
@@ -281,8 +287,8 @@ impl Shell {
                         .child(labelled(tr("Clave de emisión", "Stream key"), Input::new(&key)))
                         .child(
                             div().text_xs().text_color(gpui_kit::rgb(0x8291AD)).child(tr(
-                                "Twitch y YouTube: pega aquí la clave de tu panel de creador. El inicio de sesión con un clic llegará a Windows más adelante.",
-                                "Twitch and YouTube: paste the key from your creator dashboard. One-click sign-in is coming to Windows later.",
+                                "Twitch y YouTube: conecta tu cuenta en «Cuentas» y la clave se pone sola, o pégala aquí desde tu panel de creador.",
+                                "Twitch and YouTube: connect your account in “Accounts” and the key is filled in for you, or paste it here from your creator dashboard.",
                             )),
                         ),
                 )
@@ -709,7 +715,13 @@ impl Shell {
             .icon(IconName::Plus)
             .tooltip(tr("Añadir destino RTMP", "Add RTMP destination"))
             .on_click(cx.listener(|this, _, window, cx| this.add_destination(window, cx)));
-        panel("Destinos", "Destinations", add, v_flex().size_full().p_1().gap_0p5().overflow_y_scrollbar().children(rows), cx)
+        let accounts = Button::new("dest-accounts")
+            .ghost()
+            .xsmall()
+            .label(tr("Cuentas", "Accounts"))
+            .tooltip(tr("Conectar Twitch y YouTube", "Connect Twitch & YouTube"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_accounts(window, cx)));
+        panel("Destinos", "Destinations", h_flex().gap_1().child(accounts).child(add), v_flex().size_full().p_1().gap_0p5().overflow_y_scrollbar().children(rows), cx)
     }
 
     fn render_controls(&self, cx: &mut Context<Self>) -> Div {
@@ -797,6 +809,13 @@ impl Shell {
                 h_flex()
                     .gap_2()
                     .pr_3()
+                    .child(
+                        Button::new("title-accounts")
+                            .ghost()
+                            .xsmall()
+                            .label(self.accounts_label())
+                            .on_click(cx.listener(|this, _, window, cx| this.open_accounts(window, cx))),
+                    )
                     .when(stats.streaming, |el| el.child(badge(trf!("EN VIVO  {}", "LIVE  {}", format_clock(stats.stream_secs)), palette::live())))
                     .when(stats.recording, |el| el.child(badge(format!("REC  {}", format_clock(stats.record_secs)), palette::live())))
                     .child(div().text_xs().text_color(theme.muted_foreground).child(format!("{}×{}", self.config.video.width, self.config.video.height))),

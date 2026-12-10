@@ -6823,6 +6823,7 @@ name = "superstream-windows"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "bytes",
  "crossbeam-channel",
  "gpui-kit",

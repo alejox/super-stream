@@ -40,6 +40,10 @@ jobs:
         run: cargo test -p superstream-core -p superstream-platform-windows
 
       - name: Build Super Stream for Windows
+        env:
+          SUPERSTREAM_TWITCH_CLIENT_ID: ${{ secrets.SUPERSTREAM_TWITCH_CLIENT_ID }}
+          SUPERSTREAM_YOUTUBE_CLIENT_ID: ${{ secrets.SUPERSTREAM_YOUTUBE_CLIENT_ID }}
+          SUPERSTREAM_YOUTUBE_CLIENT_SECRET: ${{ secrets.SUPERSTREAM_YOUTUBE_CLIENT_SECRET }}
         run: cargo build --release -p superstream-windows
 
       - name: Package

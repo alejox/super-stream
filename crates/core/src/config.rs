@@ -2949,6 +2949,59 @@ impl Config {
         of_platform.find(|d| d.canvas == Canvas::Main).or(first)
     }
 
+    /// El destino principal de `platform`; si no hay, uno nuevo al final.
+    fn primary_destination_mut(&mut self, platform: Platform) -> usize {
+        let primary = self.primary_destination(platform).map(|d| d.id);
+        match self.destinations.iter().position(|d| Some(d.id) == primary) {
+            Some(ix) => ix,
+            None => {
+                self.destinations.push(Destination::new(platform));
+                self.destinations.len() - 1
+            }
+        }
+    }
+
+    /// Pone la clave de la cuenta de Twitch en su destino (lo crea si no
+    /// existe). Tras iniciar sesión, además lo activa. Devuelve si cambió algo.
+    pub fn apply_twitch_key(&mut self, key: String, enable: bool) -> bool {
+        let ix = self.primary_destination_mut(Platform::Twitch);
+        let dest = &mut self.destinations[ix];
+        let changed = dest.key != key || (enable && !dest.enabled);
+        if dest.server.trim().is_empty() {
+            dest.server = Platform::Twitch.default_server().into();
+        }
+        dest.key = key;
+        if enable {
+            dest.enabled = true;
+        }
+        changed
+    }
+
+    /// Rellena el destino de YouTube con el servidor y la clave de la cuenta,
+    /// sólo si no tenía clave (la elegida a mano se respeta) y si ninguna otra
+    /// señal de YouTube la usa ya. Tras iniciar sesión, además lo activa.
+    pub fn apply_youtube_ingest(&mut self, server: String, key: String, enable: bool) -> bool {
+        let ix = self.primary_destination_mut(Platform::YouTube);
+        // Dos señales con la misma clave se cortarían entre sí.
+        let taken = self
+            .destinations
+            .iter()
+            .enumerate()
+            .any(|(i, d)| i != ix && d.platform == Platform::YouTube && d.key.trim() == key);
+        let dest = &mut self.destinations[ix];
+        let fill = dest.key.trim().is_empty() && !taken;
+        let enable = enable && (fill || dest.is_configured());
+        let changed = fill || (enable && !dest.enabled);
+        if fill {
+            dest.server = server;
+            dest.key = key;
+        }
+        if enable {
+            dest.enabled = true;
+        }
+        changed
+    }
+
     /// Añade, desactivada, una segunda señal de `platform` para el lienzo vertical.
     pub fn add_vertical_destination(&mut self, platform: Platform) -> Destination {
         let mut dest = Destination::new(platform);
@@ -3047,6 +3100,32 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn account_keys_fill_their_destination() {
+        let mut cfg = Config { destinations: Vec::new(), ..Config::default() };
+        // Twitch: crea el destino, pone la clave y, al iniciar sesión, lo activa.
+        assert!(cfg.apply_twitch_key("live_1".into(), true));
+        let twitch = cfg.primary_destination(Platform::Twitch).unwrap().clone();
+        assert_eq!((twitch.key.as_str(), twitch.enabled), ("live_1", true));
+        assert!(!twitch.server.is_empty());
+        assert!(!cfg.apply_twitch_key("live_1".into(), false));
+        assert!(cfg.apply_twitch_key("live_2".into(), false));
+        assert_eq!(cfg.destinations.len(), 1);
+
+        // YouTube: nunca cambia una clave elegida ni repite la de otra señal.
+        let server = "rtmps://a.rtmps.youtube.com/live2".to_string();
+        cfg.destinations.push(Destination::new(Platform::YouTube));
+        let vertical = cfg.add_vertical_destination(Platform::YouTube).id;
+        cfg.destinations.iter_mut().find(|d| d.id == vertical).unwrap().key = "vertical".into();
+        let key = |cfg: &Config| cfg.primary_destination(Platform::YouTube).unwrap().key.clone();
+        cfg.apply_youtube_ingest(server.clone(), "vertical".into(), true);
+        assert_eq!(key(&cfg), "");
+        assert!(cfg.apply_youtube_ingest(server.clone(), "horizontal".into(), true));
+        assert_eq!(key(&cfg), "horizontal");
+        assert!(!cfg.apply_youtube_ingest(server, "otra".into(), true));
+        assert_eq!(key(&cfg), "horizontal");
+    }
 
     #[test]
     fn web_docks_get_fresh_ids_and_clean_urls() {

@@ -5,7 +5,7 @@ use super::chat::{self as combined, Badge, Chat, Line};
 use super::main_view::MainView;
 use super::twitch::{blocking, lucide, status_box};
 use super::{AppIcon, palette};
-use crate::config::{Destination, Platform, YouTubeAccount};
+use crate::config::{Platform, YouTubeAccount};
 use crate::i18n::tr;
 use crate::youtube::chat::{self as yt_chat, Event, Status};
 use crate::youtube::{self, api};
@@ -618,30 +618,7 @@ fn to_message(m: yt_chat::Message) -> combined::Message {
 /// Una clave ya puesta no se toca: es la que decide a qué directo programado va
 /// la señal, y la de la cuenta puede ser la de otro (p. ej. el vertical).
 fn apply_ingest(m: &mut MainView, ingest: api::Ingest, enable: bool) -> bool {
-    let primary = m.config.primary_destination(Platform::YouTube).map(|d| d.id);
-    let ix = match m.config.destinations.iter().position(|d| Some(d.id) == primary) {
-        Some(ix) => ix,
-        None => {
-            m.config.destinations.push(Destination::new(Platform::YouTube));
-            m.config.destinations.len() - 1
-        }
-    };
-    // Dos señales con la misma clave se cortarían entre sí.
-    let taken = m.config.destinations.iter().enumerate().any(|(i, d)| {
-        i != ix && d.platform == Platform::YouTube && d.key.trim() == ingest.key
-    });
-    let dest = &mut m.config.destinations[ix];
-    let fill = dest.key.trim().is_empty() && !taken;
-    let enable = enable && (fill || dest.is_configured());
-    let changed = fill || (enable && !dest.enabled);
-    if fill {
-        dest.server = ingest.server;
-        dest.key = ingest.key;
-    }
-    if enable {
-        dest.enabled = true;
-    }
-    changed
+    m.config.apply_youtube_ingest(ingest.server, ingest.key, enable)
 }
 
 // =====================================================================

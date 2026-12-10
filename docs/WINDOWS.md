@@ -13,7 +13,7 @@ sistema. Este documento explica cómo está hecha, qué funciona ya y qué falta
 | Empaquetado FLV / Enhanced RTMP | `crates/core/src/flv.rs`, `rtmp.rs` | ✓ | ✓ |
 | Reparto a N destinos con reconexión | `crates/core/src/output.rs` | ✓ | ✓ |
 | Grabación MP4 a prueba de cierres | `crates/core/src/recorder.rs` | ✓ | ✓ |
-| Twitch (chat, EventSub, Enhanced Broadcasting) y YouTube | `crates/core/src/twitch`, `youtube` | ✓ | ✓ (API; el inicio de sesión en la app llega después) |
+| Twitch (chat, EventSub, Enhanced Broadcasting) y YouTube | `crates/core/src/twitch`, `youtube` | ✓ | ✓ (inicio de sesión con un clic; chat y alertas, después) |
 | Idioma (español / inglés) | `crates/core/src/i18n.rs` | ✓ | ✓ |
 | Interfaz (GPUI) y tema «Super Stream» | `src/ui` (Mac) y `crates/app-windows/src/ui` | ✓ | ✓ |
 | Marketplace de overlays | `web/marketplace/catalog.json` | ✓ | ✓ (la web; en la app cuando haya fuente de navegador) |
@@ -60,7 +60,11 @@ al grabador del núcleo, exactamente igual que en Mac.
   visibilidad, orden y borrado.
 - Mezclador: micrófono y sonido del sistema con volumen, silencio y vúmetro.
 - Destinos RTMP/RTMPS (Twitch, YouTube, Kick, TikTok, Instagram, X o un servidor
-  propio) con clave pegada a mano; emisión a varios a la vez con reconexión.
+  propio); emisión a varios a la vez con reconexión.
+- Cuentas de Twitch y YouTube (botón «Cuentas» en Destinos o en la barra de
+  título): Twitch con el código de su página y YouTube autorizando en el
+  navegador. La clave de emisión se pone sola en su destino y la sesión se
+  retoma al abrir.
 - Grabación MP4 (H.264 + AAC) mientras se emite o por separado.
 - Ajustes de resolución, FPS, bitrates y carpeta de grabaciones.
 - Preview del lienzo (10 fps) y estadísticas: codificador, GPU, fps, kbps,
@@ -70,7 +74,7 @@ al grabador del núcleo, exactamente igual que en Mac.
 
 1. **Fuente de navegador (WebView2)**: overlays, alertas y el marketplace dentro de la app.
 2. **Texto, cuenta atrás, chat y alertas de Twitch**: hoy se muestran como «Pronto en Windows».
-3. **Inicio de sesión con Twitch y YouTube** desde la app (el núcleo ya lo trae; falta el flujo de ventana).
+3. **Chat y bot** de Twitch y YouTube en la app (las cuentas ya se conectan).
 4. **Vídeos como fuente** (Media Foundation Source Reader, igual que las cámaras).
 5. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
 6. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.
@@ -86,6 +90,12 @@ git clone https://github.com/alejox/super-stream
 cd super-stream
 cargo run --release -p superstream-windows
 ```
+
+Para iniciar sesión, la build necesita el Client ID de Twitch y, si se quiere,
+el cliente OAuth de YouTube: en `.env.local` en la raíz
+(`SUPERSTREAM_TWITCH_CLIENT_ID=…`, `SUPERSTREAM_YOUTUBE_CLIENT_ID=…`,
+`SUPERSTREAM_YOUTUBE_CLIENT_SECRET=…`) o como variables de entorno al compilar.
+Sin cliente de YouTube integrado, la ventana «Cuentas» deja pegar uno propio.
 
 El registro queda en `%APPDATA%\Super Stream\superstream.log` junto a la
 configuración. La Action `.github/workflows/windows.yml` compila cada cambio y
