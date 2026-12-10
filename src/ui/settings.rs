@@ -1382,6 +1382,7 @@ impl SettingsView {
 
     fn chat_tab(&self, cx: &mut Context<Self>) -> Div {
         let channels = self.channels_section(cx);
+        let voice = self.voice_section(cx);
         let main = &self.main;
         let chat = main.read(cx).config.chat.clone();
         let theme = cx.theme();
@@ -1436,6 +1437,7 @@ impl SettingsView {
                 cx,
             ))
             .child(channels)
+            .child(voice)
             .child(div().pt_3().pb_1().text_sm().font_semibold().child(tr("Emotes", "Emotes")))
             .child(field(
                 tr("7TV, BetterTTV y FrankerFaceZ", "7TV, BetterTTV and FrankerFaceZ"),
@@ -1446,6 +1448,107 @@ impl SettingsView {
                 switch("chat-third-party-emotes", chat.third_party_emotes, |c, on| c.third_party_emotes = on),
                 cx,
             ))
+    }
+
+    /// «Leer el chat en voz alta»: voz del sistema por el canal «Voz del chat» del mezclador.
+    fn voice_section(&self, cx: &mut Context<Self>) -> Div {
+        use crate::config::SpeechSettings;
+        let main = &self.main;
+        let speech = main.read(cx).config.chat.speech.clone();
+        let english = crate::i18n::is_english();
+        // Las voces del idioma de la interfaz primero; las demás después.
+        let lang = if english { "en_" } else { "es_" };
+        let mut voices = crate::engine::speech::voices();
+        voices.sort_by_key(|(_, l)| !l.starts_with(lang));
+        let mut voice_options: Vec<(String, Option<String>)> = vec![(tr("La del sistema", "System voice").into(), None)];
+        voice_options.extend(voices.into_iter().map(|(name, l)| (format!("{name} ({l})"), Some(name))));
+        if let Some(current) = &speech.voice
+            && !voice_options.iter().any(|(_, v)| v.as_ref() == Some(current))
+        {
+            voice_options.push((current.clone(), Some(current.clone())));
+        }
+        let rates = SpeechSettings::RATES.iter().map(|(r, es, en)| ((if english { *en } else { *es }).to_string(), *r)).collect();
+        let lengths = [80usize, 140, 200, 300, 500].iter().map(|n| (trf!("{n} caracteres", "{n} characters"), *n)).collect();
+        let switch = |id: &'static str, checked: bool, set: fn(&mut SpeechSettings, bool)| {
+            let main = main.clone();
+            Switch::new(id).small().checked(checked).on_change(move |on, _, cx| {
+                let on = *on;
+                main.update(cx, |m, cx| {
+                    set(&mut m.config.chat.speech, on);
+                    m.chat_settings_changed(cx);
+                })
+            })
+        };
+        let theme = cx.theme();
+        let off = !speech.enabled;
+        v_flex()
+            .child(div().pt_3().pb_1().text_sm().font_semibold().child(tr("Leer el chat en voz alta", "Read the chat aloud")))
+            .child(div().pb_2().text_xs().text_color(theme.muted_foreground).child(tr(
+                "Con la voz del Mac. Suena por el canal «Voz del chat» del mezclador: tiene su volumen, se emite y se graba, y de serie se oye en el monitoreo. Los mensajes ocultos por los filtros no se leen; si el chat va muy rápido, se saltan los más viejos.",
+                "With the Mac's voice. It plays on the mixer's “Chat voice” channel: it has its own volume, it's streamed and recorded, and by default you hear it in monitoring. Messages hidden by the filters aren't read; if the chat is very fast, the oldest are skipped.",
+            )))
+            .child(field(tr("Leer el chat", "Read the chat"), None, switch("speech-on", speech.enabled, |s, on| s.enabled = on), cx))
+            .child(field(
+                tr("Voz", "Voice"),
+                None,
+                choice("speech-voice", main, voice_options, speech.voice.clone(), off, |m, v, cx| {
+                    m.config.chat.speech.voice = v;
+                    m.chat_settings_changed(cx);
+                }),
+                cx,
+            ))
+            .child(field(
+                tr("Velocidad", "Speed"),
+                None,
+                choice("speech-rate", main, rates, speech.rate, off, |m, v, cx| {
+                    m.config.chat.speech.rate = v;
+                    m.chat_settings_changed(cx);
+                }),
+                cx,
+            ))
+            .child(field(
+                tr("Largo máximo", "Maximum length"),
+                Some(tr("Lo que pase se corta.", "Anything longer is cut.")),
+                choice("speech-max", main, lengths, speech.max_chars, off, |m, v, cx| {
+                    m.config.chat.speech.max_chars = v;
+                    m.chat_settings_changed(cx);
+                }),
+                cx,
+            ))
+            .child(field(tr("Decir el nombre", "Say the name"), Some(tr("«Ana dice: …»", "“Ana says: …”")), switch("speech-names", speech.read_names, |s, on| s.read_names = on), cx))
+            .child(field(
+                tr("Sólo eventos", "Events only"),
+                Some(tr("Suscripciones, Super Chats, bits, regalos y raids.", "Subscriptions, Super Chats, bits, gifts and raids.")),
+                switch("speech-events", speech.only_events, |s, on| s.only_events = on),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        Button::new("speech-test")
+                            .outline()
+                            .small()
+                            .label(tr("Probar la voz", "Test the voice"))
+                            .disabled(off)
+                            .on_click(on(main, |m, _: &ClickEvent, _, _| {
+                                let speech = &m.config.chat.speech;
+                                let text = speech
+                                    .text("Super Stream", tr("¡Hola! Así suena el chat en voz alta.", "Hi! This is how the chat sounds aloud."), None)
+                                    .unwrap_or_default();
+                                m.engine.speak(crate::engine::speech::Utterance { text, voice: speech.voice.clone(), rate: speech.rate });
+                            })),
+                    )
+                    .child(
+                        Button::new("speech-stop")
+                            .ghost()
+                            .small()
+                            .label(tr("Callar", "Stop"))
+                            .disabled(off)
+                            .on_click(on(main, |m, _: &ClickEvent, _, _| m.engine.stop_speech())),
+                    ),
+            )
     }
 
     /// «Más canales»: Kick y otros canales de Twitch, sin cuenta.

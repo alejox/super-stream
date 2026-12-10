@@ -555,6 +555,11 @@ pub struct AudioSettings {
     /// del Mac (los auriculares), como «Monitorizar y emitir» en OBS.
     pub mic_monitor: bool,
     pub system_monitor: bool,
+    /// Voz del chat (Ajustes → Chat → Leer el chat en voz alta).
+    pub speech_volume: f32,
+    pub speech_muted: bool,
+    /// De serie se oye: quien emite quiere saber qué se está leyendo.
+    pub speech_monitor: bool,
 }
 
 impl Default for AudioSettings {
@@ -572,6 +577,9 @@ impl Default for AudioSettings {
             system_muted: false,
             mic_monitor: false,
             system_monitor: false,
+            speech_volume: 1.0,
+            speech_muted: false,
+            speech_monitor: true,
         }
     }
 }
@@ -1802,6 +1810,70 @@ pub struct ChatSettings {
     pub third_party_emotes: bool,
     /// Más chats que leer: Kick y otros canales de Twitch.
     pub channels: Vec<ChatChannel>,
+    /// Leer el chat en voz alta.
+    pub speech: SpeechSettings,
+}
+
+/// Leer el chat en voz alta (canal «Voz del chat» del mezclador).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeechSettings {
+    pub enabled: bool,
+    /// Voz del sistema; `None`: la predeterminada.
+    pub voice: Option<String>,
+    /// Palabras por minuto; 0: la velocidad de la voz.
+    pub rate: u32,
+    /// Dice quién escribe antes del mensaje.
+    pub read_names: bool,
+    /// Sólo suscripciones, Super Chats, bits, regalos y raids.
+    pub only_events: bool,
+    /// Lo más largo que se lee de un mensaje.
+    pub max_chars: usize,
+}
+
+impl Default for SpeechSettings {
+    fn default() -> Self {
+        Self { enabled: false, voice: None, rate: 0, read_names: true, only_events: false, max_chars: 200 }
+    }
+}
+
+impl SpeechSettings {
+    pub const RATES: [(u32, &'static str, &'static str); 4] =
+        [(0, "Normal", "Normal"), (150, "Lenta", "Slow"), (220, "Rápida", "Fast"), (280, "Muy rápida", "Very fast")];
+
+    /// Lo que se dice de un mensaje: sin enlaces, recortado y con quién lo escribe.
+    /// `None` si no queda nada que leer.
+    pub fn text(&self, name: &str, text: &str, event: Option<&str>) -> Option<String> {
+        if self.only_events && event.is_none() {
+            return None;
+        }
+        let mut words: Vec<&str> = Vec::new();
+        let mut chars = 0;
+        let mut cut = false;
+        for word in text.split_whitespace() {
+            let word = if word.contains("://") || word.starts_with("www.") { tr("enlace", "link") } else { word };
+            // Una palabra repetida mil veces se lee tres.
+            if words.len() >= 3 && words[words.len() - 3..].iter().all(|w| *w == word) {
+                continue;
+            }
+            chars += word.chars().count() + 1;
+            if chars > self.max_chars.max(20) {
+                cut = true;
+                break;
+            }
+            words.push(word);
+        }
+        let body = words.join(" ");
+        let body = if cut { format!("{body}…") } else { body };
+        let said = match (event, body.is_empty()) {
+            (Some(event), true) => event.to_string(),
+            (Some(event), false) => format!("{event}. {body}"),
+            (None, true) => return None,
+            (None, false) if self.read_names && !name.is_empty() => trf!("{name} dice: {body}", "{name} says: {body}"),
+            (None, false) => body,
+        };
+        Some(said)
+    }
 }
 
 /// Un chat más que se lee (sin cuenta): un canal de Kick o de Twitch.
@@ -1847,6 +1919,7 @@ impl Default for ChatSettings {
             blocked_words: Vec::new(),
             third_party_emotes: true,
             channels: Vec::new(),
+            speech: SpeechSettings::default(),
         }
     }
 }
@@ -2985,6 +3058,19 @@ mod countdown_tests {
         assert_eq!(shown(true, false), CountdownState::Running { ends_at_ms: 5_000 }, "reanuda");
         assert_eq!(shown(false, true), CountdownState::Stopped);
         assert_eq!(shown(false, false), paused);
+    }
+
+    #[core::prelude::v1::test]
+    fn speech_reads_names_without_links_and_trims() {
+        let speech = SpeechSettings { max_chars: 40, ..SpeechSettings::default() };
+        assert_eq!(speech.text("Ana", "mira https://x.com ya", None).as_deref(), Some("Ana dice: mira enlace ya"));
+        assert_eq!(speech.text("Ana", "jaja jaja jaja jaja jaja", None).as_deref(), Some("Ana dice: jaja jaja jaja"));
+        assert_eq!(speech.text("Ana", "   ", None), None);
+        assert_eq!(speech.text("Ana", "", Some("Ana se suscribió")).as_deref(), Some("Ana se suscribió"));
+        let long = speech.text("", "una frase bastante larga que no cabe entera en el límite", None).unwrap();
+        assert!(long.ends_with('…') && long.chars().count() <= 42);
+        let events = SpeechSettings { only_events: true, read_names: false, ..SpeechSettings::default() };
+        assert_eq!(events.text("Ana", "hola", None), None);
     }
 
     #[core::prelude::v1::test]

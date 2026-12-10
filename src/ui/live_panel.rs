@@ -877,6 +877,10 @@ impl Render for LivePanel {
         let dot = |ok: bool, expired: bool| if expired { palette::warn() } else if ok { palette::ok() } else { theme.muted_foreground };
         let t = self.twitch.read(cx);
         let twitch_dot = dot(t.chat_status == ChatStatus::Connected, t.expired);
+        let (kick_on, speaking) = {
+            let chat = &self.main.read(cx).config.chat;
+            (chat.channels.iter().any(|c| c.enabled && c.platform == Platform::Kick), chat.speech.enabled)
+        };
         let y = self.youtube.read(cx);
         let youtube_dot = dot(y.is_live(), y.expired);
         let platform = |platform: Platform, color: Hsla| {
@@ -896,6 +900,17 @@ impl Render for LivePanel {
             .child(div().flex_1().min_w_0().text_sm().font_semibold().child("Chat"))
             .when(twitch_on, |el| el.child(platform(Platform::Twitch, twitch_dot)))
             .when(youtube_on, |el| el.child(platform(Platform::YouTube, youtube_dot)))
+            .when(kick_on, |el| el.child(platform(Platform::Kick, theme.muted_foreground)))
+            .when(speaking, |el| {
+                el.child(
+                    Button::new("chat-speech-skip")
+                        .ghost()
+                        .xsmall()
+                        .icon(AppIcon::Volume.icon())
+                        .tooltip(tr("Voz del chat: saltar el mensaje que se lee", "Chat voice: skip the current message"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.main.read(cx).engine.skip_speech())),
+                )
+            })
             .child(
                 Button::new("chat-panel-close")
                     .ghost()

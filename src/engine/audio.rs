@@ -715,6 +715,8 @@ impl Encoding {
 pub struct Mixer {
     pub mic: Arc<AudioInput>,
     pub system: Arc<AudioInput>,
+    /// Voz del chat (ver `speech`).
+    pub speech: Arc<AudioInput>,
     /// Entradas que van y vienen (audio de las fuentes de vídeo). Se sueltan
     /// solas cuando su dueño desaparece.
     media: Mutex<Vec<Weak<AudioInput>>>,
@@ -735,6 +737,7 @@ impl Mixer {
         let mixer = Arc::new(Self {
             mic: Arc::new(AudioInput::microphone()),
             system: Arc::new(AudioInput::default()),
+            speech: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
             limiter: Mutex::default(),
@@ -789,6 +792,7 @@ impl Mixer {
         let mut monitored = monitor.is_some().then_some(&mut monitor_mix[..]);
         self.mic.mix_into_with(mix, monitored.as_deref_mut(), block_time);
         self.system.mix_into_with(mix, monitored.as_deref_mut(), block_time);
+        self.speech.mix_into_with(mix, monitored.as_deref_mut(), block_time);
         self.media.lock().retain(|input| {
             let Some(input) = input.upgrade() else { return false };
             input.mix_into_with(mix, monitored.as_deref_mut(), block_time);
@@ -840,6 +844,7 @@ impl Mixer {
     pub fn refresh_monitor(&self) {
         let wanted = self.mic.monitoring()
             || self.system.monitoring()
+            || self.speech.monitoring()
             || self.media.lock().iter().filter_map(Weak::upgrade).any(|input| input.monitoring());
         let mut monitor = self.monitor.lock();
         if wanted && monitor.is_none() {
@@ -941,7 +946,7 @@ mod tests {
     #[test]
     fn aac_reanchors_to_session_time_after_repeated_mixer_stalls() {
         let mixer = Mixer {
-            mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
+            mic: Arc::default(), system: Arc::default(), speech: Arc::default(), media: Mutex::default(),
             encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false), monitor: Mutex::new(None), monitor_mix: Mutex::default(),
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -971,7 +976,7 @@ mod tests {
     #[test]
     fn a_second_rate_keeps_the_clock_of_the_first() {
         let mixer = Mixer {
-            mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
+            mic: Arc::default(), system: Arc::default(), speech: Arc::default(), media: Mutex::default(),
             encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false), monitor: Mutex::new(None), monitor_mix: Mutex::default(),
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1001,7 +1006,7 @@ mod tests {
     fn manual_resync_keeps_shared_aac_continuous_for_recording() {
         let encode = |resync: bool| {
             let mixer = Mixer {
-                mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
+                mic: Arc::default(), system: Arc::default(), speech: Arc::default(), media: Mutex::default(),
                 encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false), monitor: Mutex::new(None), monitor_mix: Mutex::default(),
             };
             let (tx, rx) = std::sync::mpsc::channel();
@@ -1195,6 +1200,7 @@ mod tests {
         let mixer = Mixer {
             mic: Arc::new(AudioInput::default()),
             system: Arc::new(AudioInput::default()),
+            speech: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
             limiter: Mutex::default(),
@@ -1219,6 +1225,7 @@ mod tests {
         let mixer = Mixer {
             mic: Arc::new(AudioInput::default()),
             system: Arc::new(AudioInput::default()),
+            speech: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
             limiter: Mutex::default(),
@@ -1252,6 +1259,7 @@ mod tests {
         let mixer = Mixer {
             mic: Arc::new(AudioInput::microphone()),
             system: Arc::new(AudioInput::default()),
+            speech: Arc::new(AudioInput::default()),
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
             limiter: Mutex::default(),

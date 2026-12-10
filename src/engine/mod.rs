@@ -10,6 +10,7 @@ pub mod enhanced;
 pub mod gpu;
 pub mod media;
 pub mod segment;
+pub mod speech;
 pub mod sys;
 pub mod video_encoder;
 pub mod voice;

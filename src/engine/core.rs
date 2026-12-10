@@ -266,7 +266,10 @@ pub struct DestStats {
 pub struct Levels {
     pub mic: (f32, f32),
     pub system: (f32, f32),
+    /// Voz del chat.
+    pub speech: (f32, f32),
     pub master: (f32, f32),
+    pub speech_live: bool,
     /// Audio de las capturadoras que se ven, en orden de la escena.
     pub sources: [Option<SourceLevel>; MAX_SOURCE_METERS],
     pub mic_live: bool,
@@ -371,6 +374,10 @@ struct Inner {
     /// Dónde está el mensaje del chat en cada lienzo (ver `Compositor::chat_rect`).
     chat_rects: Mutex<[Option<(f32, f32, f32, f32)>; 2]>,
     mixer: Arc<Mixer>,
+    /// Lee el chat en voz alta por `mixer.speech`.
+    speech: super::speech::Speech,
+    /// La voz del chat está activada (sin ella no se monitoriza su canal).
+    speech_on: AtomicBool,
     /// Serializa la creación y precalentamiento de codificadores fuera de `session.lock()`
     /// para que `Engine::stats()` en la UI nunca espere a VideoToolbox.
     pipeline_init: Mutex<()>,
@@ -605,6 +612,8 @@ impl Engine {
     pub fn new(config: &Config) -> (Self, async_channel::Receiver<()>) {
         let (preview_tx, preview_rx) = async_channel::bounded(1);
         let vertical = config.vertical.enabled.then_some((config.vertical.width, config.vertical.height));
+        let mixer = Mixer::start();
+        let speech = super::speech::Speech::start(mixer.speech.clone());
         let inner = Arc::new(Inner {
             scene: Mutex::new(Arc::new(config.program_scene())),
             overlay_len: AtomicUsize::new(config.overlay().map_or(0, |o| o.sources.len())),
@@ -629,7 +638,9 @@ impl Engine {
             preview_tx,
             native_sizes: Mutex::new(HashMap::new()),
             chat_rects: Mutex::default(),
-            mixer: Mixer::start(),
+            mixer,
+            speech,
+            speech_on: AtomicBool::new(config.chat.speech.enabled),
             source_audio: Mutex::new(Vec::new()),
             pipeline_init: Mutex::new(()),
             session: Mutex::new(None),
@@ -852,6 +863,9 @@ impl Engine {
         mixer.mic.set_voice_processing(audio.voice_processing);
         mixer.system.set_volume(audio.system_volume);
         mixer.system.set_muted(audio.system_muted);
+        mixer.speech.set_volume(audio.speech_volume);
+        mixer.speech.set_muted(audio.speech_muted);
+        mixer.speech.set_monitor(audio.speech_monitor && self.inner.speech_on.load(Ordering::Relaxed));
         mixer.mic.set_monitor(audio.mic_enabled && audio.mic_monitor);
         mixer.system.set_monitor(audio.system_enabled && audio.system_monitor);
         mixer.refresh_monitor();
@@ -1451,13 +1465,39 @@ impl Engine {
         path
     }
 
+    /// Lee un texto con la voz del sistema por el canal «Voz del chat».
+    pub fn speak(&self, utterance: super::speech::Utterance) {
+        self.inner.speech.say(utterance);
+    }
+
+    /// Activa o apaga la voz del chat (apagada, calla y no se monitoriza).
+    pub fn set_speech_enabled(&self, on: bool, audio: &AudioSettings) {
+        self.inner.speech_on.store(on, Ordering::Relaxed);
+        if !on {
+            self.stop_speech();
+        }
+        self.apply_audio(audio);
+    }
+
+    /// Calla la voz del chat y olvida lo que esperaba.
+    pub fn stop_speech(&self) {
+        self.inner.speech.stop();
+    }
+
+    /// Salta el mensaje que se está leyendo.
+    pub fn skip_speech(&self) {
+        self.inner.speech.skip();
+    }
+
     /// Picos de audio desde la última lectura (para los vúmetros).
     pub fn levels(&self) -> Levels {
         let mixer = &self.inner.mixer;
         Levels {
             mic: mixer.mic.take_peak(),
             system: mixer.system.take_peak(),
+            speech: mixer.speech.take_peak(),
             master: mixer.take_master_peak(),
+            speech_live: mixer.speech.is_live(),
             mic_live: mixer.mic.is_live(),
             system_live: mixer.system.is_live(),
             mic_clipping: mixer.mic.clipping(),

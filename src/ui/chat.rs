@@ -179,8 +179,9 @@ impl Chat {
     }
 
     /// Los filtros valen para los mensajes que llegan a partir de ahora.
-    pub fn set_settings(&mut self, settings: &ChatSettings) {
+    pub fn set_settings(&mut self, settings: &ChatSettings, cx: &mut Context<Self>) {
         self.settings = settings.clone();
+        cx.notify();
     }
 
     pub fn set_twitch_extra_emotes(&mut self, emotes: HashMap<String, String>) {
@@ -236,6 +237,9 @@ impl Chat {
                         .into_iter()
                         .map(|(range, url)| Emote { range, url })
                         .collect();
+                }
+                if self.settings.speech.enabled {
+                    self.speak(message);
                 }
                 for emote in &message.emotes {
                     self.load_picture(&emote.url, cx);
@@ -319,6 +323,28 @@ impl Chat {
         });
         self.update_feeds();
         cx.notify();
+    }
+
+    /// Lee el mensaje en voz alta (sin sus emotes, que no se pronuncian).
+    fn speak(&self, message: &Message) {
+        let mut text = String::with_capacity(message.text.len());
+        let mut at = 0;
+        for emote in &message.emotes {
+            if emote.range.start >= at && emote.range.end <= message.text.len() {
+                text.push_str(&message.text[at..emote.range.start]);
+                at = emote.range.end;
+            }
+        }
+        text.push_str(&message.text[at.min(message.text.len())..]);
+        let event = match (&message.super_chat, &message.label) {
+            (Some(paid), _) => Some(format!("{} · {}", message.name, paid.amount)),
+            (None, Some(label)) => Some(label.text.clone()),
+            (None, None) => None,
+        };
+        let speech = &self.settings.speech;
+        if let Some(text) = speech.text(&message.name, &text, event.as_deref()) {
+            self.engine.speak(crate::engine::speech::Utterance { text, voice: speech.voice.clone(), rate: speech.rate });
+        }
     }
 
     /// Quita las líneas que cumplen `matches` (sólo en Super Stream: no toca la

@@ -162,6 +162,7 @@ pub struct MainView {
     pub(super) enumerating_devices: bool,
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
+    speech_slider: Entity<SliderState>,
     /// Volumen del audio de cada capturadora en el mezclador (por fuente).
     source_sliders: HashMap<u64, (Entity<SliderState>, Subscription)>,
     history: History,
@@ -249,7 +250,19 @@ impl MainView {
             cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(config.audio.mic_volume));
         let system_slider =
             cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(config.audio.system_volume));
+        let speech_slider =
+            cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(config.audio.speech_volume));
         let subs = vec![
+            cx.subscribe(&speech_slider, |this: &mut Self, _, ev: &SliderEvent, cx| match ev {
+                SliderEvent::Change(v) => {
+                    this.config.audio.speech_volume = v.start();
+                    this.audio_volume_dragging(cx);
+                }
+                SliderEvent::Release(v) => {
+                    this.config.audio.speech_volume = v.start();
+                    this.audio_changed(cx);
+                }
+            }),
             cx.subscribe(&mic_slider, |this: &mut Self, _, ev: &SliderEvent, cx| match ev {
                 SliderEvent::Change(v) => {
                     this.config.audio.mic_volume = v.start();
@@ -317,6 +330,7 @@ impl MainView {
             enumerating_devices: false,
             mic_slider,
             system_slider,
+            speech_slider,
             source_sliders: HashMap::new(),
             history,
             displays_seen: Vec::new(),
@@ -711,8 +725,10 @@ impl MainView {
     /// Tras cambiar los filtros o los emotes del chat en `config.chat`.
     pub fn chat_settings_changed(&mut self, cx: &mut Context<Self>) {
         let settings = self.config.chat.clone();
-        self.chat.update(cx, |c, _| c.set_settings(&settings));
+        self.chat.update(cx, |c, cx| c.set_settings(&settings, cx));
         self.channels.update(cx, |c, cx| c.sync(&settings.channels, cx));
+        self.engine.set_speech_enabled(settings.speech.enabled, &self.config.audio);
+        cx.notify();
         self.settings_changed(cx);
     }
 
@@ -2368,6 +2384,7 @@ impl Render for Shell {
                         for (ix, source) in meters.sources.iter().enumerate() {
                             active[3 + ix] = source.and_then(|(id, _)| m.camera_audio(id)).map(|(_, a)| !a.muted);
                         }
+                        active[meters::SPEECH_BAR / 2] = Some(m.config.chat.speech.enabled && !audio.speech_muted);
                         let gray = cx.theme().border;
                         canvas(
                             |_, _, _| {},
@@ -3207,7 +3224,7 @@ impl Hold {
 /// rehace también todas las que contiene.
 /// Lo que el mezclador muestra de los vúmetros: señal del micro y del sistema,
 /// saturación del micro y qué capturadoras tienen pista (y si llega señal).
-type MixerLive = (bool, bool, bool, [Option<(u64, bool)>; crate::engine::MAX_SOURCE_METERS]);
+type MixerLive = (bool, bool, bool, [Option<(u64, bool)>; crate::engine::MAX_SOURCE_METERS], bool);
 
 /// Ancho de cada canal del mezclador en vertical.
 const MIXER_COLUMN_WIDTH: f32 = 104.;
@@ -3307,7 +3324,7 @@ impl Dock {
             // De los vúmetros, el mezclador sólo muestra si hay señal; el nivel lo pinta `Shell`.
             cx.observe(&meters, |this: &mut Self, meters, cx| {
                 let m = meters.read(cx);
-                let live = (m.mic_live, m.system_live, m.mic_clipping, m.sources);
+                let live = (m.mic_live, m.system_live, m.mic_clipping, m.sources, m.speech_live);
                 if live != this.live {
                     this.live = live;
                     this.notify_panel(DockPanel::Mixer, cx);
@@ -3331,7 +3348,7 @@ impl Dock {
             panels,
             meters,
             meter_slots,
-            live: (false, false, false, [None; crate::engine::MAX_SOURCE_METERS]),
+            live: (false, false, false, [None; crate::engine::MAX_SOURCE_METERS], false),
             scene_hints: false,
             hold: Hold::Idle,
             hold_hint: false,
@@ -4151,6 +4168,39 @@ impl Dock {
                 })),
             },
         ];
+        // Sólo con la voz del chat activada (Ajustes → Chat): si no, sobra en el mezclador.
+        if m.config.chat.speech.enabled {
+            channels.push(MixerChannel {
+                n: 1000,
+                name: tr("Voz del chat", "Chat voice").into(),
+                detail: h_flex()
+                    .gap_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(AppIcon::MessageSquare.icon().size_3().flex_none())
+                    .child(div().truncate().child(tr("Lee el chat en voz alta", "Reads the chat aloud")))
+                    .into_any_element(),
+                enabled: true,
+                muted: audio.speech_muted,
+                monitor: audio.speech_monitor,
+                volume: audio.speech_volume,
+                live: meters.speech_live,
+                clipping: false,
+                slot: meters::SPEECH_BAR,
+                slider: Some(m.speech_slider.clone()),
+                icons: (AppIcon::Volume.icon(), AppIcon::VolumeOff.icon()),
+                mute: Rc::new(|m, cx| {
+                    m.config.audio.speech_muted = !m.config.audio.speech_muted;
+                    m.audio_changed(cx);
+                }),
+                monitor_toggle: Rc::new(|m, cx| {
+                    m.config.audio.speech_monitor = !m.config.audio.speech_monitor;
+                    m.audio_changed(cx);
+                }),
+                enable: None,
+            });
+        }
         for (ix, source) in meters.sources.iter().enumerate() {
             let Some((id, live)) = *source else { continue };
             let Some((name, audio)) = m.camera_audio(id) else { continue };

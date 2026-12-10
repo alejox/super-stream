@@ -19,9 +19,11 @@ use crate::engine::{Engine, MAX_SOURCE_METERS};
 use gpui_kit::*;
 use std::time::{Duration, Instant};
 
-/// Barras (L/R): micro, sistema, máster y el audio de hasta
-/// `MAX_SOURCE_METERS` capturadoras.
-pub const BARS: usize = 6 + 2 * MAX_SOURCE_METERS;
+/// Barras (L/R): micro, sistema, máster, el audio de hasta
+/// `MAX_SOURCE_METERS` capturadoras y la voz del chat (las dos últimas).
+pub const BARS: usize = 8 + 2 * MAX_SOURCE_METERS;
+/// Primera barra de la voz del chat.
+pub const SPEECH_BAR: usize = BARS - 2;
 
 /// Suelo de los medidores (dB FS).
 pub const FLOOR_DB: f32 = -60.;
@@ -126,6 +128,7 @@ pub struct Meters {
     pub sources: [Option<(u64, bool)>; MAX_SOURCE_METERS],
     pub mic_live: bool,
     pub system_live: bool,
+    pub speech_live: bool,
     /// El micrófono llega recortado del dispositivo.
     pub mic_clipping: bool,
     /// Pico retenido de cada barra (dB).
@@ -166,6 +169,7 @@ impl Meters {
             sources: [None; MAX_SOURCE_METERS],
             mic_live: false,
             system_live: false,
+            speech_live: false,
             mic_clipping: false,
             held: [FLOOR_DB; BARS],
             drawn: [FLOOR_DB; BARS],
@@ -199,6 +203,7 @@ impl Meters {
         let raw = self.engine.levels();
         let mut peaks = [0f32; BARS];
         peaks[..6].copy_from_slice(&[raw.mic.0, raw.mic.1, raw.system.0, raw.system.1, raw.master.0, raw.master.1]);
+        peaks[SPEECH_BAR..].copy_from_slice(&[raw.speech.0, raw.speech.1]);
         let mut sources = [None; MAX_SOURCE_METERS];
         for (ix, level) in raw.sources.iter().enumerate() {
             if let Some(level) = level {
@@ -218,9 +223,11 @@ impl Meters {
         let mut changed = self.sources != sources
             || self.mic_live != raw.mic_live
             || self.system_live != raw.system_live
+            || self.speech_live != raw.speech_live
             || self.mic_clipping != raw.mic_clipping;
         self.mic_live = raw.mic_live;
         self.system_live = raw.system_live;
+        self.speech_live = raw.speech_live;
         self.mic_clipping = raw.mic_clipping;
         self.sources = sources;
         for ((shown, held), peak) in self.db.iter_mut().zip(&mut self.held).zip(peaks) {
