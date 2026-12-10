@@ -13,7 +13,7 @@ use super::live_panel::LivePanel;
 use super::meters::{self, Meters};
 use super::twitch::Twitch;
 use super::youtube::YouTube;
-use super::{CopyItem, PasteItem, Redo, Undo};
+use super::{CopyItem, PasteItem, Redo, ToggleSnap, Undo};
 use super::{
     AppIcon, DeleteSelected, NudgeDown, NudgeLeft, NudgeRight, NudgeUp, OpenMarketplace, OpenSettings, ShowAbout, ToggleRecord,
     ToggleStream, ToggleChatPanel, ChatZoomIn, ChatZoomOut, format_bytes, format_clock, steady,
@@ -143,6 +143,8 @@ pub struct MainView {
     pub mics: Vec<DeviceInfo>,
     pub default_mic: Option<DeviceInfo>,
     drag: Option<Drag>,
+    /// Guías del imán que actúan en el arrastre en curso (coordenadas de lienzo).
+    pub guides: Vec<superstream_core::snap::Guide>,
     dirty: bool,
     /// Hay un guardado en segundo plano en curso: el siguiente espera a que
     /// acabe, para que uno antiguo nunca quede escrito encima de otro más nuevo.
@@ -281,6 +283,7 @@ impl MainView {
             mics: devices::list_microphones(),
             default_mic: devices::default_microphone(),
             drag: None,
+            guides: Vec::new(),
             dirty: false,
             saving: Default::default(),
             device_probe: Default::default(),
@@ -1372,34 +1375,82 @@ impl MainView {
         let (sx, sy, sw, sh) = drag.start_rect;
         let (cw, ch) = (self.canvas().0 as f32, self.canvas().1 as f32);
         let mut crop = drag.start_crop;
+        // Imán: a los bordes y al centro del lienzo y a los bordes de las demás
+        // fuentes visibles. Con ⇧ (o desactivado en Edición) se mueve libre.
+        let snapping = !free && !self.config.ui.snap_off && snap > 0.;
+        let editing = self.editing_canvas();
+        let targets = superstream_core::snap::Targets::new(
+            (cw, ch),
+            self.config
+                .active_scene()
+                .sources
+                .iter()
+                .filter(|s| s.id != drag.id)
+                .map(|s| s.layout(editing))
+                .filter(|l| l.visible)
+                .map(|l| (l.x, l.y, l.w, l.h)),
+        );
+        let mut guides = Vec::new();
         let rect = match drag.kind {
             DragKind::Move => {
-                let snap_axis = |value: f32, size: f32, canvas: f32| {
-                    [0., canvas - size, (canvas - size) / 2.]
-                        .into_iter()
-                        .find(|target| (value - target).abs() <= snap)
-                        .unwrap_or(value)
-                };
-                let (x, y) = (sx + dx, sy + dy);
-                let (x, y) = if free { (x, y) } else { (snap_axis(x, sw, cw), snap_axis(y, sh, ch)) };
+                let (mut x, mut y) = (sx + dx, sy + dy);
+                if snapping {
+                    let (gx, gy);
+                    (x, gx) = targets.snap_span(true, x, sw, snap);
+                    (y, gy) = targets.snap_span(false, y, sh, snap);
+                    guides.extend(gx.into_iter().chain(gy));
+                }
                 (x.round(), y.round(), sw, sh)
             }
             DragKind::Resize(edges) if edges.count_ones() == 1 => {
-                // Lateral: cambia un solo eje.
+                // Lateral: cambia un solo eje; el borde que se mueve se imanta.
                 let (mut x, mut y, mut w, mut h) = (sx, sy, sw, sh);
+                let vertical = matches!(edges, LEFT | RIGHT);
+                let edge = match edges {
+                    LEFT => sx + dx.min(sw - 16.),
+                    RIGHT => sx + sw + dx,
+                    TOP => sy + dy.min(sh - 16.),
+                    _ => sy + sh + dy,
+                };
+                let (edge, guide) = if snapping { targets.snap_edge(vertical, edge, snap) } else { (edge, None) };
+                guides.extend(guide);
                 match edges {
-                    LEFT => (x, w) = (sx + dx.min(sw - 16.), (sw - dx).max(16.)),
-                    RIGHT => w = (sw + dx).max(16.),
-                    TOP => (y, h) = (sy + dy.min(sh - 16.), (sh - dy).max(16.)),
-                    _ => h = (sh + dy).max(16.),
+                    LEFT => (x, w) = (edge.min(sx + sw - 16.), (sx + sw - edge).max(16.)),
+                    RIGHT => w = (edge - sx).max(16.),
+                    TOP => (y, h) = (edge.min(sy + sh - 16.), (sy + sh - edge).max(16.)),
+                    _ => h = (edge - sy).max(16.),
                 }
                 (x.round(), y.round(), w.round(), h.round())
             }
             DragKind::Resize(edges) => {
                 let right = edges & RIGHT != 0;
                 let bottom = edges & BOTTOM != 0;
-                let w = (sw + if right { dx } else { -dx }).max(16.);
-                let h = if free { (sh + if bottom { dy } else { -dy }).max(16.) } else { w * sh / sw.max(1.) };
+                let mut w = (sw + if right { dx } else { -dx }).max(16.);
+                let mut h = if free { (sh + if bottom { dy } else { -dy }).max(16.) } else { w * sh / sw.max(1.) };
+                if snapping {
+                    // En proporción: se imanta el borde (vertical u horizontal) que
+                    // quede más cerca de un objetivo y el otro lo sigue.
+                    let ratio = sw.max(1.) / sh.max(1.);
+                    let ex = if right { sx + w } else { sx + sw - w };
+                    let ey = if bottom { sy + h } else { sy + sh - h };
+                    let (sx_edge, gx) = targets.snap_edge(true, ex, snap);
+                    let (sy_edge, gy) = targets.snap_edge(false, ey, snap);
+                    let by_x = gx.map(|g| ((sx_edge - ex).abs(), g));
+                    let by_y = gy.map(|g| ((sy_edge - ey).abs(), g));
+                    match (by_x, by_y) {
+                        (Some((dx_, g)), by_y) if by_y.is_none_or(|(dy_, _)| dx_ <= dy_) => {
+                            w = (if right { sx_edge - sx } else { sx + sw - sx_edge }).max(16.);
+                            h = w / ratio;
+                            guides.push(g);
+                        }
+                        (_, Some((_, g))) => {
+                            h = (if bottom { sy_edge - sy } else { sy + sh - sy_edge }).max(16.);
+                            w = h * ratio;
+                            guides.push(g);
+                        }
+                        _ => {}
+                    }
+                }
                 let x = if right { sx } else { sx + sw - w };
                 let y = if bottom { sy } else { sy + sh - h };
                 (x.round(), y.round(), w.round(), h.round())
@@ -1412,6 +1463,10 @@ impl MainView {
         };
         let id = drag.id;
         let canvas = self.editing_canvas();
+        if self.guides != guides {
+            self.guides = guides;
+            self.preview_signal.update(cx, |_, cx| cx.notify());
+        }
         if self.source_mut(id).is_some_and(|source| source.set_geometry(canvas, rect, crop)) {
             self.engine.set_source_geometry(id, canvas, rect, crop);
             // Al soltar (`preview_mouse_up`) se notifica a toda la ventana.
@@ -1420,6 +1475,10 @@ impl MainView {
     }
 
     fn preview_mouse_up(&mut self, cx: &mut Context<Self>) {
+        if !self.guides.is_empty() {
+            self.guides.clear();
+            self.preview_signal.update(cx, |_, cx| cx.notify());
+        }
         if self.drag.take().is_some() {
             // Cada arrastre es un paso propio de deshacer.
             self.history.record(&self.config.scenes, self.config.active_scene, false);
@@ -1901,6 +1960,22 @@ impl Render for Shell {
             .on_action(on(main, |m, _: &Redo, _, cx| m.redo(cx)))
             .on_action(on(main, |m, _: &CopyItem, window, cx| m.copy_selection(window, cx)))
             .on_action(on(main, |m, _: &PasteItem, _, cx| m.paste(cx)))
+            .on_action(on(main, |m, _: &ToggleSnap, window, cx| {
+                m.config.ui.snap_off = !m.config.ui.snap_off;
+                m.settings_changed(cx);
+                let (title, detail) = if m.config.ui.snap_off {
+                    (tr("Imán desactivado", "Snapping off"), tr("Las fuentes se mueven libres, sin guías.", "Sources move freely, without guides."))
+                } else {
+                    (
+                        tr("Imán activado", "Snapping on"),
+                        tr(
+                            "Las fuentes se pegan al centro y a los bordes, con guías. Mantén ⇧ para moverlas libres.",
+                            "Sources snap to the center and edges, with guides. Hold ⇧ to move them freely.",
+                        ),
+                    )
+                };
+                window.push_notification(Notification::info(detail).title(title), cx);
+            }))
             .on_action(on(main, |m, _: &ToggleChatPanel, _, cx| m.toggle_chat_panel(cx)))
             .on_action(on(main, |m, _: &ChatZoomIn, _, cx| m.zoom_chat(1, cx)))
             .on_action(on(main, |m, _: &ChatZoomOut, _, cx| m.zoom_chat(-1, cx)))
@@ -2488,6 +2563,7 @@ impl Render for PreviewView {
             ((layout.x, layout.y, layout.w, layout.h), layout.crop, source.locked)
         });
         let empty = m.config.active_scene().sources.is_empty();
+        let guides = m.guides.clone();
         self.engine.preview_seen();
         let frames: ArrayVec<(Canvas, crate::engine::sys::PixelBuffer), 2> =
             canvases.iter().filter_map(|(c, _)| Some((*c, self.engine.preview_frame(*c)?))).collect();
@@ -2591,6 +2667,7 @@ impl Render for PreviewView {
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, _| {
+                                paint_guides(window, bounds, &canvases, editing, canvas_size, &guides);
                                 let Some(((x, y, w, h), crop, locked)) = selection else { return };
                                 let Some((_, rect)) =
                                     canvas_rects(bounds, &canvases).into_iter().find(|(c, _)| *c == editing)
@@ -4542,6 +4619,35 @@ fn paint_meter_levels(
                 at += len;
             }
         });
+    }
+}
+
+/// Guías del imán sobre el lienzo que se edita: líneas de lado a lado; la del
+/// centro del lienzo, más visible.
+fn paint_guides(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    canvases: &[(Canvas, (u32, u32))],
+    editing: Canvas,
+    canvas_size: (u32, u32),
+    guides: &[superstream_core::snap::Guide],
+) {
+    if guides.is_empty() {
+        return;
+    }
+    let Some((_, rect)) = canvas_rects(bounds, canvases).into_iter().find(|(c, _)| *c == editing) else { return };
+    let k = f32::from(rect.size.width) / canvas_size.0.max(1) as f32;
+    let t = px(1.);
+    for guide in guides {
+        let color = if guide.center { palette::live() } else { gpui_kit::hsla(0.83, 0.9, 0.65, 1.) };
+        let line = if guide.vertical {
+            let x = rect.origin.x + px(guide.at * k);
+            Bounds { origin: point(x - t / 2., rect.origin.y), size: size(t, rect.size.height) }
+        } else {
+            let y = rect.origin.y + px(guide.at * k);
+            Bounds { origin: point(rect.origin.x, y - t / 2.), size: size(rect.size.width, t) }
+        };
+        window.paint_quad(fill(line, color));
     }
 }
 

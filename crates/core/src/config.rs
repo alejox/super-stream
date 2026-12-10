@@ -1821,6 +1821,8 @@ pub struct UiSettings {
     /// Faders del mezclador en vertical (columnas, como una mesa de mezclas) en
     /// lugar de en horizontal (filas).
     pub mixer_vertical: bool,
+    /// Sin imán ni guías al mover y redimensionar fuentes en el preview.
+    pub snap_off: bool,
     /// Panel lateral de Twitch (chat e información del stream) visible.
     pub twitch_panel: bool,
     /// Pasos del 10 % que se ha agrandado (o reducido) la letra del chat.

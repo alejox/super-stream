@@ -25,6 +25,7 @@ pub mod h264;
 pub mod output;
 pub mod recorder;
 pub mod rtmp;
+pub mod snap;
 pub mod threads;
 pub mod twitch;
 pub mod youtube;
