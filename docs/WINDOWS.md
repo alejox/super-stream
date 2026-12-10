@@ -66,9 +66,14 @@ al grabador del núcleo, exactamente igual que en Mac.
   navegador. La clave de emisión se pone sola en su destino y la sesión se
   retoma al abrir.
 - Chat de Twitch y YouTube juntos a la derecha del preview: escribir a una
-  plataforma o a las dos, `/me`, mensajes borrados por moderación, Super Chats,
+  plataforma o a las dos, mensajes borrados por moderación, Super Chats,
   suscripciones y raids, espectadores de YouTube y la hora (menú «⋯»). Se
   oculta y se muestra con «Chat» en la barra de título.
+- Emotes con imagen: los de Twitch, 7TV, BetterTTV y FrankerFaceZ (se pueden
+  quitar en «⋯») y los emojis de YouTube.
+- Comandos de Twitch con sugerencias al escribir «/»: `/me`, `/ban`,
+  `/timeout`, `/clear`, `/slow`, `/followers`, `/subscribers`, `/emoteonly`,
+  `/shoutout`, `/raid`, `/mod`, `/vip`, `/marker`, `/commercial`…
 - Bot del chat (botón «Bot» en la cabecera del chat), igual que en Mac:
   comandos con espera y sólo para mods, mensajes automáticos cada cierto
   tiempo y respuestas a seguidores, suscripciones, regalos, raids, bits y
@@ -82,11 +87,10 @@ al grabador del núcleo, exactamente igual que en Mac.
 
 1. **Fuente de navegador (WebView2)**: overlays, alertas y el marketplace dentro de la app.
 2. **Texto, cuenta atrás, chat y alertas de Twitch**: hoy se muestran como «Pronto en Windows».
-3. **Comandos de moderación** (`/ban`, `/timeout`…) y emotes con imagen en el chat.
-4. **Vídeos como fuente** (Media Foundation Source Reader, igual que las cámaras).
-5. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
-6. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.
-7. Instalador (MSIX o Inno Setup) y firma.
+3. **Vídeos como fuente** (Media Foundation Source Reader, igual que las cámaras).
+4. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
+5. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.
+6. Instalador (MSIX o Inno Setup) y firma.
 
 ## Compilar y probar
 

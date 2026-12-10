@@ -4,6 +4,10 @@
 //! una en su hilo); aquí se juntan los mensajes, se pintan y se escribe a una
 //! plataforma o a las dos. También lleva el bot: oye lo que llega y escribe
 //! lo que decide `superstream_core::bot` con tu cuenta.
+//!
+//! Los emotes (de Twitch, 7TV, BetterTTV, FrankerFaceZ y los emojis de
+//! YouTube) se descargan la primera vez que aparecen y se pintan como imagen.
+//! Los comandos de Twitch («/ban», «/timeout»…) van por su API.
 
 use super::{icon, palette};
 use crate::config::{BotSettings, Platform, StreamEvent, StreamEventInfo};
@@ -15,13 +19,15 @@ use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerStat
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use superstream_core::bot::{self, Bot, Incoming};
 use superstream_core::twitch::api as tw;
 use superstream_core::twitch::chat::{self as tw_chat, ChatEvent, ChatStatus, NoticeKind};
 use superstream_core::twitch::commands::{self, Command};
+use superstream_core::twitch::third_party;
 use superstream_core::youtube::api as yt;
 use superstream_core::youtube::chat::{self as yt_chat, Alert};
 
@@ -41,6 +47,8 @@ pub enum ChatNotice {
     Times(bool),
     /// Abrir la ventana del bot.
     OpenBot,
+    /// Se han activado o quitado los emotes de 7TV, BTTV y FFZ.
+    ThirdPartyEmotes(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +88,15 @@ struct Message {
     label: Option<(String, u32)>,
     /// Super Chat: importe ya formateado.
     paid: Option<String>,
+    /// Emotes con imagen: qué parte de `text` sustituyen (en bytes, en orden) y su URL.
+    emotes: Vec<(Range<usize>, String)>,
+}
+
+/// Imagen de un emote.
+enum Picture {
+    Loading,
+    Ready(Arc<Image>),
+    Failed,
 }
 
 enum Body {
@@ -132,18 +149,25 @@ pub struct Chat {
     bot_settings: BotSettings,
     /// Emitiendo: los mensajes automáticos pueden esperar al directo.
     live: bool,
+    pictures: HashMap<String, Picture>,
+    /// Emotes de Twitch que puedes usar (nombre → id), para pintar lo que envías.
+    twitch_emotes: Arc<HashMap<String, String>>,
+    /// Los de 7TV, BTTV y FFZ del canal (nombre → URL).
+    extra_emotes: Arc<HashMap<String, String>>,
+    third_party: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<ChatNotice> for Chat {}
 
 impl Chat {
-    pub fn new(times: bool, bot_settings: BotSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Escribe en el chat…", "Write in the chat…")));
-        let subscription = cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                this.send(window, cx);
-            }
+    pub fn new(times: bool, third_party: bool, bot_settings: BotSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Escribe en el chat… («/» para comandos)", "Write in the chat… (“/” for commands)")));
+        let subscription = cx.subscribe_in(&input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => this.send(window, cx),
+            // Las sugerencias de comandos siguen a lo que se escribe.
+            InputEvent::Change => cx.notify(),
+            _ => {}
         });
         // Los mensajes automáticos del bot, una vez por segundo.
         cx.spawn(async move |this, cx| {
@@ -169,6 +193,10 @@ impl Chat {
             bot: Bot::default(),
             bot_settings,
             live: false,
+            pictures: HashMap::new(),
+            twitch_emotes: Arc::default(),
+            extra_emotes: Arc::default(),
+            third_party,
             _subscriptions: vec![subscription],
         }
     }
@@ -194,6 +222,7 @@ impl Chat {
             me: None,
         });
         self.watch_follows(session, cx);
+        self.load_emotes(session, cx);
         cx.spawn(async move |this, cx| {
             while let Ok(first) = rx.recv().await {
                 let mut batch = vec![first];
@@ -250,6 +279,75 @@ impl Chat {
             _ => {}
         }
         cx.notify();
+    }
+
+    /// Los emotes que puedes usar en Twitch y los de 7TV, BTTV y FFZ del canal.
+    fn load_emotes(&mut self, session: u64, cx: &mut Context<Self>) {
+        let Some(twitch) = &self.twitch else { return };
+        self.twitch_emotes = Arc::default();
+        self.extra_emotes = Arc::default();
+        let (client, user_id) = (twitch.client.clone(), twitch.user_id.clone());
+        let extra_user = user_id.clone();
+        cx.spawn(async move |this, cx| {
+            let emotes = crate::ui::blocking(move || Ok(third_party::emotes(&extra_user))).await.unwrap_or_default();
+            this.update(cx, |this, _| {
+                if this.twitch_session == session {
+                    log::info!("Twitch: {} emotes de 7TV, BTTV y FFZ", emotes.len());
+                    this.extra_emotes = Arc::new(emotes);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.spawn(async move |this, cx| match crate::ui::blocking(move || client.emotes(&user_id)).await {
+            Ok(emotes) => {
+                this.update(cx, |this, _| {
+                    if this.twitch_session == session {
+                        this.twitch_emotes = Arc::new(emotes);
+                    }
+                })
+                .ok();
+            }
+            Err(e) => log::warn!("Emotes de Twitch: {e:#}"),
+        })
+        .detach();
+    }
+
+    /// Los emotes de un mensaje de Twitch: los que trae y, en las demás palabras, los de 7TV, BTTV y FFZ.
+    fn twitch_emotes_in(&self, text: &str, native: Vec<(Range<usize>, String)>) -> Vec<(Range<usize>, String)> {
+        if !self.third_party || self.extra_emotes.is_empty() {
+            return native;
+        }
+        let extra = &self.extra_emotes;
+        third_party::merge(text, native, |word| extra.get(word).cloned())
+    }
+
+    /// Descarga la imagen de un emote la primera vez que aparece.
+    fn load_picture(&mut self, url: &str, cx: &mut Context<Self>) {
+        if self.pictures.contains_key(url) {
+            return;
+        }
+        self.pictures.insert(url.to_string(), Picture::Loading);
+        let url = url.to_string();
+        cx.spawn(async move |this, cx| {
+            let file = download_image(url.clone()).await;
+            this.update(cx, |this, cx| {
+                let picture = file.and_then(|file| {
+                    let format = image_format(&file).ok_or_else(|| anyhow::anyhow!("formato desconocido"))?;
+                    Ok(Picture::Ready(Arc::new(Image::from_bytes(format, file))))
+                });
+                let picture = picture.unwrap_or_else(|e| {
+                    log::warn!("Emote del chat: {e:#}");
+                    Picture::Failed
+                });
+                this.pictures.insert(url, picture);
+                // El emote ocupa otro ancho que su texto.
+                this.scroller.update(cx, |s, cx| s.remeasure(cx));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Seguidores nuevos para el bot: se pregunta a la API mientras haya que darles las gracias.
@@ -337,7 +435,13 @@ impl Chat {
                             moderator: message.badges.iter().any(|(set, _)| set == "broadcaster" || set == "moderator"),
                         });
                     }
-                    lines.push(Body::Message(from_twitch(message)))
+                    let native = message
+                        .emotes
+                        .iter()
+                        .map(|(range, id)| (range.clone(), twitch_emote_url(id)))
+                        .collect();
+                    let emotes = self.twitch_emotes_in(&message.text, native);
+                    lines.push(Body::Message(Message { emotes, ..from_twitch(message) }))
                 }
                 ChatEvent::Notice(text) => lines.push(Body::Notice(text)),
                 ChatEvent::Clear(Some(login)) => changed |= self.delete(Platform::Twitch, |m| m.author == login),
@@ -418,6 +522,7 @@ impl Chat {
                         roles: Vec::new(),
                         label: Some((notice, alert_color(alert))),
                         paid: None,
+                        emotes: Vec::new(),
                     }))
                 }
                 yt_chat::Event::Banned(channel) => changed |= self.delete(Platform::YouTube, |m| m.author == channel),
@@ -464,6 +569,17 @@ impl Chat {
         if bodies.is_empty() {
             return;
         }
+        let urls: Vec<String> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::Message(message) => Some(message.emotes.iter().map(|(_, url)| url.clone())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for url in urls {
+            self.load_picture(&url, cx);
+        }
         let time: SharedString = chrono::Local::now().format("%H:%M").to_string().into();
         let added = bodies.len();
         self.lines.extend(bodies.into_iter().map(|body| Line { platform, time: time.clone(), body, deleted: false }));
@@ -503,8 +619,29 @@ impl Chat {
         if text.is_empty() {
             return;
         }
+        // Los comandos («/ban»…) son de Twitch y van por su API, no al chat.
+        let mut action = false;
+        let mut message = text.clone();
+        if text.starts_with('/') && self.twitch.is_some() {
+            match commands::parse(&text) {
+                Ok(Some(Command::Me(me))) => (message, action) = (me, true),
+                Ok(None) => {}
+                Ok(Some(command)) => {
+                    self.run_command(command, cx);
+                    self.input.update(cx, |s, cx| s.set_value("", window, cx));
+                    cx.notify();
+                    return;
+                }
+                Err(e) => {
+                    self.push(Platform::Twitch, vec![Body::Error(e)], cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let to_twitch = self.to_twitch && self.twitch_ready();
-        let to_youtube = self.to_youtube && self.youtube_ready();
+        // `/me` es sólo de Twitch.
+        let to_youtube = self.to_youtube && self.youtube_ready() && !action;
         if !to_twitch && !to_youtube {
             let why = if !self.has_connections() {
                 tr("Conecta Twitch o YouTube en «Cuentas» para escribir.", "Connect Twitch or YouTube in “Accounts” to write.")
@@ -517,26 +654,6 @@ impl Chat {
             cx.notify();
             return;
         }
-        // Comandos de Twitch: de momento sólo /me (el resto llegará con el bot).
-        let (message, action) = if text.starts_with('/') {
-            match commands::parse(&text) {
-                Ok(Some(Command::Me(action))) => (action, true),
-                Ok(None) => (text.clone(), false),
-                Ok(Some(_)) => {
-                    let error = tr("Ese comando aún no funciona en Windows: sólo /me.", "That command doesn't work on Windows yet: only /me.");
-                    self.push(Platform::Twitch, vec![Body::Error(error.into())], cx);
-                    cx.notify();
-                    return;
-                }
-                Err(e) => {
-                    self.push(Platform::Twitch, vec![Body::Error(e)], cx);
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            (text.clone(), false)
-        };
         if to_twitch && self.write_twitch(&message, action, cx) && !action {
             // Tus propios comandos («!discord») también los contesta el bot.
             let user = self.twitch.as_ref().map(|t| t.me.as_ref().map_or(t.login.clone(), |me| me.0.clone())).unwrap_or_default();
@@ -552,12 +669,67 @@ impl Chat {
         cx.notify();
     }
 
+    /// Un comando de moderación o del canal, por la API de Twitch.
+    fn run_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        let Some(twitch) = &self.twitch else { return };
+        let (client, user_id, session) = (twitch.client.clone(), twitch.user_id.clone(), self.twitch_session);
+        cx.spawn(async move |this, cx| {
+            let result = crate::ui::blocking(move || client.run_command(&user_id, &command)).await;
+            this.update(cx, |this, cx| {
+                if this.twitch_session != session {
+                    return;
+                }
+                let line = match result {
+                    Ok(done) => Body::Notice(done),
+                    Err(e) if tw::needs_login(&e) => {
+                        Body::Error(tr("La sesión de Twitch ha caducado: vuelve a conectarla en «Cuentas».", "Your Twitch session expired: reconnect it in “Accounts”.").into())
+                    }
+                    Err(e) => Body::Error(format!("{e:#}")),
+                };
+                this.push(Platform::Twitch, vec![line], cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Los comandos que empiezan por lo escrito, o la ayuda del que se está escribiendo.
+    fn command_help(&self, cx: &App) -> Vec<&'static commands::CommandInfo> {
+        if self.twitch.is_none() {
+            return Vec::new();
+        }
+        let value = self.input.read(cx).value();
+        let Some(typed) = value.strip_prefix('/') else { return Vec::new() };
+        match typed.split_once(char::is_whitespace) {
+            // Con argumentos: sólo la ayuda de ese comando.
+            Some((name, _)) => {
+                let name = name.to_lowercase();
+                commands::suggestions(&format!("/{name}")).into_iter().filter(|c| c.name == name).collect()
+            }
+            None => commands::suggestions(&value).into_iter().take(8).collect(),
+        }
+    }
+
+    fn complete(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let value = format!("/{name} ");
+        self.input.update(cx, |s, cx| {
+            s.set_value(value, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Escribe en Twitch con tu cuenta y lo pinta (Twitch no devuelve lo que enviamos).
     fn write_twitch(&mut self, text: &str, action: bool, cx: &mut Context<Self>) -> bool {
         let Some(twitch) = &self.twitch else { return false };
         let line = if twitch.handle.send(if action { format!("/me {text}") } else { text.to_string() }) {
             let (name, color, badges) = twitch.me.clone().unwrap_or_else(|| (twitch.login.clone(), None, vec![("broadcaster".into(), "1".into())]));
+            let own = &self.twitch_emotes;
+            let native = third_party::merge(text, Vec::new(), |word| own.get(word).map(|id| twitch_emote_url(id)));
+            let emotes = self.twitch_emotes_in(text, native);
             Body::Message(Message {
+                emotes,
                 id: String::new(),
                 author: twitch.login.clone(),
                 color: name_color(&name, color),
@@ -687,12 +859,21 @@ impl Chat {
         });
         let weak = cx.entity().downgrade();
         let times = self.times;
+        let third_party = self.third_party;
         let menu = Button::new("chat-menu").ghost().xsmall().icon(IconName::Ellipsis).dropdown_menu(move |menu, _, _| {
-            let (w1, w2) = (weak.clone(), weak.clone());
+            let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
             menu.item(PopupMenuItem::new(tr("Mostrar la hora", "Show the time")).checked(times).on_click(move |_, _, cx| {
                 w1.update(cx, |this, cx| {
                     this.times = !this.times;
                     cx.emit(ChatNotice::Times(this.times));
+                    cx.notify();
+                })
+                .ok();
+            }))
+            .item(PopupMenuItem::new(tr("Emotes de 7TV, BTTV y FFZ", "7TV, BTTV and FFZ emotes")).checked(third_party).on_click(move |_, _, cx| {
+                w3.update(cx, |this, cx| {
+                    this.third_party = !this.third_party;
+                    cx.emit(ChatNotice::ThirdPartyEmotes(this.third_party));
                     cx.notify();
                 })
                 .ok();
@@ -726,7 +907,7 @@ impl Chat {
     }
 
     fn composer(&self, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
         let both = self.twitch.is_some() && self.youtube.is_some();
         let target = |platform: Platform, on: bool, cx: &mut Context<Self>| {
             let label = match platform {
@@ -748,7 +929,27 @@ impl Chat {
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_target(platform, cx)))
                 .child(logo(platform, 14.))
         };
-        h_flex()
+        let help: Vec<AnyElement> = self
+            .command_help(cx)
+            .into_iter()
+            .map(|info| {
+                let name = info.name;
+                h_flex()
+                    .id(SharedString::from(format!("chat-command-{name}")))
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette::row_hover()))
+                    .on_click(cx.listener(move |this, _, window, cx| this.complete(name, window, cx)))
+                    .child(div().flex_none().text_sm().font_semibold().text_color(palette::accent()).child(format!("/{name}")))
+                    .when(!info.args.is_empty(), |el| el.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(info.args)))
+                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(info.help))
+                    .into_any_element()
+            })
+            .collect();
+        let composer = h_flex()
             .flex_none()
             .gap_1()
             .p_2()
@@ -763,7 +964,13 @@ impl Chat {
                     .icon(icon("send"))
                     .tooltip(tr("Enviar (Intro)", "Send (Enter)"))
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-            )
+            );
+        v_flex()
+            .flex_none()
+            .when(!help.is_empty(), |el| {
+                el.child(v_flex().px_1().pt_1().max_h(px(240.)).overflow_hidden().border_t_1().border_color(theme.border).children(help))
+            })
+            .child(composer)
     }
 }
 
@@ -793,7 +1000,7 @@ impl Render for Chat {
                 let Some(chat) = weak.upgrade() else { return div().into_any_element() };
                 let chat = chat.read(cx);
                 match chat.lines.get(ix) {
-                    Some(line) => chat_line(line, chat.times, cx),
+                    Some(line) => chat_line(line, chat.times, &chat.pictures, cx),
                     None => div().into_any_element(),
                 }
             })
@@ -807,7 +1014,7 @@ impl Render for Chat {
     }
 }
 
-fn chat_line(line: &Line, times: bool, cx: &App) -> AnyElement {
+fn chat_line(line: &Line, times: bool, pictures: &HashMap<String, Picture>, cx: &App) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     let message = match &line.body {
         Body::Notice(text) => return notice(text, muted, palette::accent().opacity(0.1)),
@@ -853,15 +1060,52 @@ fn chat_line(line: &Line, times: bool, cx: &App) -> AnyElement {
                                     .text_color(rgb(color))
                                     .child(text)
                             }))
-                            .child(div().flex_1().min_w(px(80.)).child(paragraph(message, line.deleted, muted))),
+                                                .child(div().flex_1().min_w(px(80.)).child(paragraph(message, line.deleted, muted, pictures))),
                     )
                 }),
         )
         .into_any_element()
 }
 
-/// «Nombre: texto» en un solo párrafo que se parte por palabras.
-fn paragraph(message: &Message, deleted: bool, muted: Hsla) -> StyledText {
+/// «Nombre: texto» en un solo párrafo que se parte por palabras. Con emotes,
+/// cada palabra y cada imagen van sueltas para que se partan igual.
+fn paragraph(message: &Message, deleted: bool, muted: Hsla, pictures: &HashMap<String, Picture>) -> AnyElement {
+    if !deleted && !message.emotes.is_empty() {
+        return rich_paragraph(message, pictures);
+    }
+    styled_paragraph(message, deleted, muted).into_any_element()
+}
+
+fn rich_paragraph(message: &Message, pictures: &HashMap<String, Picture>) -> AnyElement {
+    let italic = message.action.then_some(message.color);
+    let word = |text: &str| div().mr(px(SPACE)).when_some(italic, |el, color| el.italic().text_color(color)).child(text.to_string());
+    let mut pieces: Vec<AnyElement> = vec![
+        div()
+            .mr(px(SPACE))
+            .font_semibold()
+            .text_color(message.color)
+            .child(if message.action { message.name.clone() } else { format!("{}:", message.name) })
+            .into_any_element(),
+    ];
+    let text = &message.text;
+    let mut at = 0;
+    for (range, url) in &message.emotes {
+        let Some(code) = text.get(range.clone()).filter(|_| range.start >= at) else { continue };
+        pieces.extend(text[at..range.start].split_whitespace().map(|w| word(w).into_any_element()));
+        pieces.push(match pictures.get(url) {
+            Some(Picture::Ready(image)) => {
+                img(image.clone()).flex_none().size(px(EMOTE)).mr(px(SPACE)).object_fit(ObjectFit::Contain).into_any_element()
+            }
+            Some(Picture::Loading) => div().flex_none().size(px(EMOTE)).mr(px(SPACE)).into_any_element(),
+            Some(Picture::Failed) | None => word(code).into_any_element(),
+        });
+        at = range.end;
+    }
+    pieces.extend(text[at.min(text.len())..].split_whitespace().map(|w| word(w).into_any_element()));
+    h_flex().flex_wrap().items_center().children(pieces).into_any_element()
+}
+
+fn styled_paragraph(message: &Message, deleted: bool, muted: Hsla) -> StyledText {
     let text = if deleted { tr("(mensaje borrado)", "(message deleted)") } else { message.text.as_str() };
     let separator = if message.action { " " } else { ": " };
     let full = format!("{}{separator}{text}", message.name);
@@ -874,6 +1118,45 @@ fn paragraph(message: &Message, deleted: bool, muted: Hsla) -> StyledText {
         highlights.push((name_end..full.len(), HighlightStyle { color: Some(message.color), font_style: Some(FontStyle::Italic), ..Default::default() }));
     }
     StyledText::new(full).with_highlights(highlights)
+}
+
+/// Separación entre palabras cuando van sueltas, y tamaño de un emote.
+const SPACE: f32 = 4.;
+const EMOTE: f32 = 24.;
+
+fn twitch_emote_url(id: &str) -> String {
+    format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/static/dark/2.0")
+}
+
+/// Descarga una imagen en uno de dos hilos fijos (así un chat lleno de emotes
+/// nuevos no abre cien conexiones a la vez).
+async fn download_image(url: String) -> anyhow::Result<Vec<u8>> {
+    type Job = (String, async_channel::Sender<anyhow::Result<Vec<u8>>>);
+    static POOL: std::sync::LazyLock<crossbeam_channel::Sender<Job>> = std::sync::LazyLock::new(|| {
+        let (tx, rx) = crossbeam_channel::bounded::<Job>(256);
+        for n in 0..2 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new().name(format!("chat-images-{n}")).spawn(move || {
+                while let Ok((url, reply)) = rx.recv() {
+                    let _ = reply.send_blocking(superstream_core::twitch::http::download(&url));
+                }
+            });
+        }
+        tx
+    });
+    let (reply_tx, reply_rx) = async_channel::bounded(1);
+    POOL.try_send((url, reply_tx)).map_err(|_| anyhow::anyhow!("Cola de imágenes llena"))?;
+    reply_rx.recv().await.map_err(|_| anyhow::anyhow!("Descarga de imagen interrumpida"))?
+}
+
+fn image_format(file: &[u8]) -> Option<ImageFormat> {
+    Some(match file {
+        [0x89, b'P', b'N', b'G', ..] => ImageFormat::Png,
+        [0xFF, 0xD8, ..] => ImageFormat::Jpeg,
+        [b'G', b'I', b'F', ..] => ImageFormat::Gif,
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => ImageFormat::Webp,
+        _ => return None,
+    })
 }
 
 fn notice(text: &str, color: Hsla, background: Hsla) -> AnyElement {
@@ -909,6 +1192,7 @@ fn from_twitch(message: tw_chat::ChatMessage) -> Message {
         action: message.action,
         label,
         paid: None,
+        emotes: Vec::new(),
     }
 }
 
@@ -950,6 +1234,7 @@ fn twitch_roles(badges: &[(String, String)]) -> Vec<Role> {
 }
 
 fn from_youtube(message: yt_chat::Message) -> Message {
+    let emotes = superstream_core::youtube::emojis::find(&message.text);
     let mut roles = Vec::new();
     if message.owner {
         roles.push(Role::Broadcaster);
@@ -982,6 +1267,7 @@ fn from_youtube(message: yt_chat::Message) -> Message {
         roles,
         label: None,
         paid: message.amount,
+        emotes,
     }
 }
 

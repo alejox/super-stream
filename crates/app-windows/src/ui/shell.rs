@@ -83,7 +83,7 @@ impl Shell {
             this.config.audio.system_volume = slider.read(cx).value().start().clamp(0., 1.);
             this.audio_changed(cx);
         }));
-        let chat = cx.new(|cx| Chat::new(config.ui.chat_times, config.bot.clone(), window, cx));
+        let chat = cx.new(|cx| Chat::new(config.ui.chat_times, config.chat.third_party_emotes, config.bot.clone(), window, cx));
         subscriptions.push(cx.subscribe_in(&chat, window, |this: &mut Self, _, notice: &ChatNotice, window, cx| {
             match notice {
                 ChatNotice::Expired(Platform::Twitch) => this.accounts.twitch.expired = true,
@@ -94,6 +94,10 @@ impl Shell {
                     this.save();
                 }
                 ChatNotice::OpenBot => this.open_bot(window, cx),
+                ChatNotice::ThirdPartyEmotes(on) => {
+                    this.config.chat.third_party_emotes = *on;
+                    this.save();
+                }
             }
             cx.notify();
         }));
