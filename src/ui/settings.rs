@@ -64,9 +64,10 @@ pub fn open_tab(m: &mut MainView, tab: usize, window: &mut Window, cx: &mut Cont
     let config = m.config.clone();
     let twitch = m.twitch.clone();
     let youtube = m.youtube.clone();
+    let channels = m.channels.clone();
     let live = m.live_signal.clone();
     let view = cx.new(|cx| {
-        let mut view = SettingsView::new(main, twitch, youtube, live, &config, window, cx);
+        let mut view = SettingsView::new(main, (twitch, youtube, channels), live, &config, window, cx);
         view.tab = tab.min(TAB_COUNT - 1);
         view
     });
@@ -128,8 +129,13 @@ const BODY_HEIGHT: f32 = 470.;
 impl SettingsView {
     fn new(
         main: Entity<MainView>,
-        twitch: Entity<super::twitch::Twitch>,
-        youtube: Entity<super::youtube::YouTube>,
+        // Se crea dentro de `MainView::update`: lo que haga falta de ella llega
+        // ya sacado, porque leerla aquí cerraría la app.
+        (twitch, youtube, channels): (
+            Entity<super::twitch::Twitch>,
+            Entity<super::youtube::YouTube>,
+            Entity<super::channels::Channels>,
+        ),
         live: Entity<super::main_view::Ticker>,
         config: &crate::config::Config,
         window: &mut Window,
@@ -211,7 +217,6 @@ impl SettingsView {
                 this.add_channel(window, cx);
             }
         }));
-        let channels = main.read(cx).channels.clone();
         subs.push(cx.observe(&channels, |_, _, cx| cx.notify()));
         let web_name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Nombre (opcional)", "Name (optional)")));
         let web_url = cx.new(|cx| InputState::new(window, cx).placeholder(tr("https://…", "https://…")));
