@@ -6,7 +6,7 @@
 //! por `localhost`). No hace falta ningún navegador dentro de la app.
 
 use super::{Shell, labelled, palette};
-use crate::config::{TwitchAccount, YouTubeAccount};
+use crate::config::{Platform, TwitchAccount, YouTubeAccount};
 use crate::i18n::tr;
 use anyhow::{anyhow, bail};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -163,7 +163,10 @@ impl Shell {
         client.set_on_refresh(move |access, refresh| {
             let _ = tx.try_send((access, refresh));
         });
-        account.client = Some(client);
+        account.client = Some(client.clone());
+        if let Some(login) = self.config.twitch.as_ref().map(|a| a.login.clone()) {
+            self.chat.update(cx, |chat, cx| chat.connect_twitch(client, login, cx));
+        }
         cx.spawn(async move |this, cx| {
             while let Ok((access, refresh)) = rx.recv().await {
                 let alive = this
@@ -196,7 +199,8 @@ impl Shell {
         client.set_on_refresh(move |access, refresh| {
             let _ = tx.try_send((access, refresh));
         });
-        account.client = Some(client);
+        account.client = Some(client.clone());
+        self.chat.update(cx, |chat, cx| chat.connect_youtube(client, cx));
         cx.spawn(async move |this, cx| {
             while let Ok((access, refresh)) = rx.recv().await {
                 let alive = this
@@ -260,6 +264,8 @@ impl Shell {
             refresh_token,
         });
         self.config.apply_twitch_key(key, true);
+        // Recién conectada, el chat se ve.
+        self.config.ui.twitch_panel = true;
         self.save();
         self.accounts.twitch.login = Login::Idle;
         self.twitch_session(client, cx);
@@ -285,6 +291,7 @@ impl Shell {
         }
         self.config.twitch = None;
         self.save();
+        self.chat.update(cx, |chat, cx| chat.disconnect(Platform::Twitch, cx));
         cx.notify();
     }
 
@@ -352,6 +359,7 @@ impl Shell {
                         if let Some(ingest) = ingest {
                             this.config.apply_youtube_ingest(ingest.server, ingest.key, true);
                         }
+                        this.config.ui.twitch_panel = true;
                         this.save();
                         this.accounts.youtube.login = Login::Idle;
                         this.youtube_session(client, cx);
@@ -389,6 +397,7 @@ impl Shell {
         }
         self.config.youtube = None;
         self.save();
+        self.chat.update(cx, |chat, cx| chat.disconnect(Platform::YouTube, cx));
         cx.notify();
     }
 

@@ -3,6 +3,7 @@
 //! Destinos | Controles.
 
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9, ToggleRecord, ToggleStream};
+use super::chat::{Chat, ChatNotice};
 use super::{format_bytes, format_clock, icon, palette};
 use crate::config::{Config, Destination, Platform, Scene, SourceKind};
 use crate::engine::{Command, Engine, SourceSupport, Stats};
@@ -15,7 +16,7 @@ use gpui_kit::component::resizable::{ResizablePanel, ResizableState, h_resizable
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use smallvec::smallvec;
@@ -27,6 +28,8 @@ mod accounts;
 
 const TOP_HEIGHT: f32 = 40.;
 const STATUS_HEIGHT: f32 = 28.;
+/// Ancho del chat, a la derecha del preview.
+const CHAT_WIDTH: f32 = 340.;
 const DOCK_HEIGHT: f32 = 268.;
 const COLUMN_GAP: f32 = 8.;
 const MARKETPLACE_URL: &str = "https://alejox.github.io/super-stream/marketplace/";
@@ -59,6 +62,7 @@ pub struct Shell {
     focus: FocusHandle,
     selected_source: Option<u64>,
     accounts: accounts::Accounts,
+    chat: Entity<Chat>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -75,6 +79,19 @@ impl Shell {
         subscriptions.push(cx.subscribe_in(&system_volume, window, |this: &mut Self, slider, _: &SliderEvent, _, cx| {
             this.config.audio.system_volume = slider.read(cx).value().start().clamp(0., 1.);
             this.audio_changed(cx);
+        }));
+        let chat = cx.new(|cx| Chat::new(config.ui.chat_times, window, cx));
+        subscriptions.push(cx.subscribe(&chat, |this: &mut Self, _, notice: &ChatNotice, cx| {
+            match notice {
+                ChatNotice::Expired(Platform::Twitch) => this.accounts.twitch.expired = true,
+                ChatNotice::Expired(Platform::YouTube) => this.accounts.youtube.expired = true,
+                ChatNotice::Expired(_) => {}
+                ChatNotice::Times(on) => {
+                    this.config.ui.chat_times = *on;
+                    this.save();
+                }
+            }
+            cx.notify();
         }));
         // Sondeo del motor: estadísticas y frame del preview (~15 veces por segundo).
         cx.spawn(async move |this, cx| {
@@ -98,6 +115,7 @@ impl Shell {
             focus: cx.focus_handle(),
             selected_source: None,
             accounts: accounts::Accounts::default(),
+            chat,
             _subscriptions: subscriptions,
         };
         this.resume_accounts(cx);
@@ -117,6 +135,14 @@ impl Shell {
             }
         }
         cx.notify();
+    }
+
+    fn has_accounts(&self) -> bool {
+        self.config.twitch.is_some() || self.config.youtube.is_some()
+    }
+
+    fn chat_visible(&self) -> bool {
+        self.config.ui.twitch_panel && self.has_accounts()
     }
 
     fn save(&self) {
@@ -324,6 +350,7 @@ impl Shell {
             self.engine.send(Command::StopStream);
         } else {
             self.engine.send(Command::StartStream(self.config.destinations.clone()));
+            self.chat.read(cx).stream_started();
         }
         cx.notify();
     }
@@ -809,6 +836,21 @@ impl Shell {
                 h_flex()
                     .gap_2()
                     .pr_3()
+                    .when(self.has_accounts(), |el| {
+                        el.child(
+                            Button::new("title-chat")
+                                .ghost()
+                                .xsmall()
+                                .label(tr("Chat", "Chat"))
+                                .selected(self.config.ui.twitch_panel)
+                                .tooltip(tr("Mostrar u ocultar el chat", "Show or hide the chat"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.ui.twitch_panel = !this.config.ui.twitch_panel;
+                                    this.save();
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("title-accounts")
                             .ghost()
@@ -826,7 +868,7 @@ impl Shell {
     fn render_preview(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (cw, ch) = (self.config.video.width.max(1) as f32, self.config.video.height.max(1) as f32);
-        div().flex_1().min_h_0().w_full().p_3().flex().items_center().justify_center().bg(theme.background).child(
+        div().flex_1().min_w_0().h_full().p_3().flex().items_center().justify_center().bg(theme.background).child(
             div()
                 .max_h_full()
                 .max_w_full()
@@ -901,6 +943,7 @@ impl Render for Shell {
         let title_bar = self.render_title_bar(cx);
         let preview = self.render_preview(cx);
         let status = self.render_status(cx);
+        let chat_visible = self.chat_visible();
         let theme = cx.theme();
         v_flex()
             .size_full()
@@ -920,7 +963,11 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Scene8, _, cx| this.select_scene(7, cx)))
             .on_action(cx.listener(|this, _: &Scene9, _, cx| this.select_scene(8, cx)))
             .child(title_bar)
-            .child(preview)
+            .child(
+                h_flex().flex_1().min_h_0().w_full().child(preview).when(chat_visible, |el| {
+                    el.child(div().flex_none().w(px(CHAT_WIDTH)).h_full().border_l_1().border_color(theme.border).child(self.chat.clone()))
+                }),
+            )
             .child(status)
             .child(
                 div()

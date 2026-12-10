@@ -2,6 +2,7 @@
 //! (preview arriba; abajo el dock con Escenas | Fuentes | Mezclador de audio |
 //! Destinos | Controles) con el tema «Super Stream».
 
+mod chat;
 mod shell;
 
 use crate::config::Config;
@@ -22,11 +23,16 @@ macro_rules! embedded_icons {
 }
 
 const ICONS: &[(&str, &[u8])] =
-    embedded_icons!["monitor", "window", "camera", "image", "radio", "record", "layers", "volume", "volume-off", "mic-off", "sparkles", "pencil"];
+    embedded_icons!["monitor", "window", "camera", "image", "radio", "record", "layers", "volume", "volume-off", "mic-off", "sparkles", "pencil", "send"];
+
+const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
+    ("superstream/platforms/twitch.svg", include_bytes!("../../../../resources/platforms/twitch.svg")),
+    ("superstream/platforms/youtube.svg", include_bytes!("../../../../resources/platforms/youtube.svg")),
+];
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = ICONS.iter().find(|(name, _)| *name == path) {
+        if let Some((_, bytes)) = ICONS.iter().chain(PLATFORM_LOGOS).find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
         gpui_kit::assets::Assets.load(path)
@@ -57,6 +63,9 @@ pub mod palette {
     }
     pub fn accent() -> Hsla {
         rgb(0x2DD4F0).into()
+    }
+    pub fn row_hover() -> Hsla {
+        rgb(0x141C2E).into()
     }
 }
 

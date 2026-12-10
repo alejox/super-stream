@@ -6825,6 +6825,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "bytes",
+ "chrono",
  "crossbeam-channel",
  "gpui-kit",
  "image",
