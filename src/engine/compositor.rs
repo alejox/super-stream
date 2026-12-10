@@ -586,6 +586,8 @@ pub struct Compositor {
     feed_messages: std::sync::Arc<Vec<ChatMessage>>,
     /// En directo no se enseñan los mensajes de ejemplo.
     feed_live: bool,
+    /// Espectadores del directo, para las fuentes que los enseñan.
+    viewers: u64,
     /// Alerta que pintan las fuentes «Alertas de Twitch».
     alert: twitch_alerts::Shown,
     /// Capas de esas fuentes del último `compose`: no entran en la salida común
@@ -704,6 +706,7 @@ impl Compositor {
             feeds: HashMap::new(),
             feed_messages: Default::default(),
             feed_live: false,
+            viewers: 0,
             alert: Default::default(),
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
@@ -862,13 +865,15 @@ impl Compositor {
                     .map(|image| (LayerFrame::Raster(image), None))
                 }
                 SourceKind::Countdown(countdown) => {
+                    let viewers = self.viewers;
                     let detail = ImageDetail::Countdown {
-                        seconds: countdown.remaining_secs(now_ms),
+                        seconds: countdown.shown_key(now_ms, viewers),
                         finished: countdown.is_finished(now_ms),
                     };
                     self.cached(source, detail, |this| {
                         appkit_text(|| {
-                            this.rasterize_card_pooled(&countdown_card(&countdown.display_text(now_ms), &countdown.style)?)
+                            let text = countdown.shown_text(now_ms, viewers);
+                            this.rasterize_card_pooled(&countdown_card(&text, &countdown.style)?)
                         })
                     })
                     .map(|image| (LayerFrame::Raster(image), None))
@@ -1142,6 +1147,10 @@ impl Compositor {
 
     /// Pone al día las fuentes «Chat» con los últimos mensajes. Devuelve si hay
     /// que volver a componer. Se llama en cada tick: sin novedades no hace nada.
+    pub fn set_viewers(&mut self, viewers: u64) {
+        self.viewers = viewers;
+    }
+
     pub fn update_feeds(&mut self, messages: &std::sync::Arc<Vec<ChatMessage>>, live: bool) -> bool {
         let changed = live != self.feed_live || !std::sync::Arc::ptr_eq(messages, &self.feed_messages);
         if changed {
@@ -1703,12 +1712,21 @@ struct Fill {
     rgb: u32,
     alpha: f64,
     radius: f64,
+    /// Grosor del trazo; con 0, se rellena.
+    stroke: f64,
 }
 
 impl Fill {
     /// Ocupa toda la tarjeta (el fondo).
     fn whole(size: (f64, f64), rgb: u32, alpha: f64, radius: f64) -> Self {
-        Self { rect: CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(size.0, size.1)), rgb, alpha, radius }
+        Self { rect: CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(size.0, size.1)), rgb, alpha, radius, stroke: 0.0 }
+    }
+
+    /// Un borde de `width` por dentro de toda la tarjeta.
+    fn border(size: (f64, f64), rgb: u32, width: f64, radius: f64) -> Self {
+        let half = width / 2.0;
+        let rect = CGRect::new(CGPoint::new(half, half), CGSize::new(size.0 - width, size.1 - width));
+        Self { rect, rgb, alpha: 1.0, radius: (radius - half).max(0.0), stroke: width }
     }
 }
 
@@ -1836,7 +1854,7 @@ fn rasterize_card(card: &Card) -> Option<PixelBuffer> {
 
 /// Pinta los fondos, las imágenes y los textos de `card`.
 fn paint_card(ctx: &CGContext, card: &Card) {
-    for &Fill { rect, rgb, alpha, radius } in &card.fills {
+    for &Fill { rect, rgb, alpha, radius, stroke } in &card.fills {
         let color = CGColor::new_srgb(
             ((rgb >> 16) & 0xFF) as f64 / 255.0,
             ((rgb >> 8) & 0xFF) as f64 / 255.0,
@@ -1845,9 +1863,15 @@ fn paint_card(ctx: &CGContext, card: &Card) {
         );
         let radius = radius.clamp(0.0, rect.size.width.min(rect.size.height) / 2.0);
         let path = platform::cg::rounded_rect(rect, radius);
-        CGContext::set_fill_color_with_color(Some(ctx), Some(&color));
         CGContext::add_path(Some(ctx), Some(&path));
-        CGContext::fill_path(Some(ctx));
+        if stroke > 0.0 {
+            CGContext::set_stroke_color_with_color(Some(ctx), Some(&color));
+            CGContext::set_line_width(Some(ctx), stroke);
+            CGContext::stroke_path(Some(ctx));
+        } else {
+            CGContext::set_fill_color_with_color(Some(ctx), Some(&color));
+            CGContext::fill_path(Some(ctx));
+        }
     }
     CGContext::set_interpolation_quality(Some(ctx), CGInterpolationQuality::High);
     if card.shadow > 0.0 {
@@ -2070,7 +2094,7 @@ fn chat_card(chat: &ChatHighlight, style: &ChatOverlayStyle, max_width: f32) -> 
     if let Some(name) = name {
         let circle_top = pad_y + ((header_h - avatar) / 2.0).round();
         let circle = CGRect::new(at(pad_x, circle_top, avatar), CGSize::new(avatar, avatar));
-        fills.push(Fill { rect: circle, rgb: chat.color, alpha: 1.0, radius: avatar / 2.0 });
+        fills.push(Fill { rect: circle, rgb: chat.color, alpha: 1.0, radius: avatar / 2.0, stroke: 0.0 });
         if let Some(image) = chat.avatar.as_deref().and_then(platform::cg::decode_image) {
             images.push(CardImage { image, rect: circle, radius: avatar / 2.0 });
         } else if let Some(letter) = chat_initial(&chat.name).and_then(|c| text_block(&c, &initial_font, background)) {

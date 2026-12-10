@@ -366,6 +366,8 @@ struct Inner {
     twitch_alert: Mutex<Option<Arc<crate::config::TwitchAlert>>>,
     /// Últimos mensajes, para las fuentes «Chat».
     chat_messages: Mutex<Arc<Vec<crate::config::ChatMessage>>>,
+    /// Espectadores del directo (todas las plataformas).
+    viewers: AtomicU64,
     /// Última vez (ns) que la UI pintó el preview; si deja de pintarse (ventana
     /// oculta, pantalla bloqueada) el motor deja de renderizarlo.
     preview_seen_ns: AtomicU64,
@@ -634,6 +636,7 @@ impl Engine {
             chat_highlight: Mutex::new(None),
             twitch_alert: Mutex::new(None),
             chat_messages: Mutex::default(),
+            viewers: AtomicU64::new(0),
             preview_seen_ns: AtomicU64::new(super::sys::now_ns()),
             preview_tx,
             native_sizes: Mutex::new(HashMap::new()),
@@ -695,6 +698,10 @@ impl Engine {
     // ----- escena y captura -----
 
     /// Últimos mensajes del chat, en orden, para las fuentes «Chat».
+    pub fn set_viewers(&self, viewers: u64) {
+        self.inner.viewers.store(viewers, Ordering::Relaxed);
+    }
+
     pub fn set_chat_messages(&self, messages: Vec<crate::config::ChatMessage>) {
         *self.inner.chat_messages.lock() = Arc::new(messages);
     }
@@ -1807,10 +1814,13 @@ impl RenderScene {
                 let size_only = background.is_some_and(|bg| i < bg) || (outside && !source.effects.shadow);
                 frames.insert(i, RenderInput { slot, generation: (0, 0), size_only, last_size: None });
             }
-            if let SourceKind::Countdown(c) = &source.kind
-                && let CountdownState::Running { ends_at_ms } = c.state
-            {
-                clocks.push((ends_at_ms, u64::MAX));
+            if let SourceKind::Countdown(c) = &source.kind {
+                if let CountdownState::Running { ends_at_ms } = c.state {
+                    clocks.push((ends_at_ms, u64::MAX));
+                } else if !c.is_timer() {
+                    // El reloj y los espectadores se miran cada segundo.
+                    clocks.push((u64::MAX, u64::MAX));
+                }
             }
         }
         Self { original: original.clone(), layout, split, size, frames, clocks }
@@ -2130,7 +2140,11 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             }
         }
         let chat_messages = inner.chat_messages.lock().clone();
-        let feeds_changed = comps.each_mut().map(|comp| comp.update_feeds(&chat_messages, any_live));
+        let viewers = inner.viewers.load(Ordering::Relaxed);
+        let feeds_changed = comps.each_mut().map(|comp| {
+            comp.set_viewers(viewers);
+            comp.update_feeds(&chat_messages, any_live)
+        });
         let preview_size = *inner.preview_size.lock();
         let mut new_preview: [Option<PixelBuffer>; 2] = [None, None];
 

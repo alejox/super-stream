@@ -726,12 +726,35 @@ pub enum CountdownState {
     Paused { remaining_ms: u64 },
 }
 
+/// Qué cuenta la fuente.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CountdownMode {
+    /// Cuenta atrás hasta cero.
+    #[default]
+    Timer,
+    /// La hora local.
+    Clock,
+    /// Los espectadores del directo, sumando todas las plataformas.
+    Viewers,
+}
+
+impl CountdownMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CountdownMode::Timer => tr("Cuenta atrás", "Countdown"),
+            CountdownMode::Clock => tr("Reloj", "Clock"),
+            CountdownMode::Viewers => tr("Espectadores", "Viewers"),
+        }
+    }
+}
+
 /// Mayor duración admitida: 99:59:59.
 pub const COUNTDOWN_MAX_SECS: u64 = 99 * 3600 + 59 * 60 + 59;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Countdown {
+    pub mode: CountdownMode,
     pub duration_secs: u64,
     pub state: CountdownState,
     pub style: CountdownStyle,
@@ -744,6 +767,7 @@ pub struct Countdown {
 impl Default for Countdown {
     fn default() -> Self {
         Self {
+            mode: CountdownMode::Timer,
             duration_secs: 5 * 60,
             state: CountdownState::Stopped,
             style: CountdownStyle::default(),
@@ -754,6 +778,30 @@ impl Default for Countdown {
 }
 
 impl Countdown {
+    /// Un reloj: la hora local.
+    pub fn clock() -> Self {
+        let style = CountdownStyle { size: 72.0, bg_radius: 20.0, bg_padding: 24.0, ..CountdownStyle::default() };
+        Self { mode: CountdownMode::Clock, auto_start: false, auto_reset: false, style, ..Self::default() }
+    }
+
+    /// Los espectadores del directo.
+    pub fn viewers() -> Self {
+        let style = CountdownStyle {
+            size: 56.0,
+            prefix: "👀".into(),
+            bg_radius: 999.0,
+            bg_padding: 20.0,
+            bg_rgb: 0xE5243B,
+            bg_opacity: 0.9,
+            ..CountdownStyle::default()
+        };
+        Self { mode: CountdownMode::Viewers, auto_start: false, auto_reset: false, style, ..Self::default() }
+    }
+
+    pub fn is_timer(&self) -> bool {
+        self.mode == CountdownMode::Timer
+    }
+
     pub fn remaining_ms(&self, now: u64) -> u64 {
         match self.state {
             CountdownState::Stopped => self.duration_secs.saturating_mul(1000),
@@ -777,6 +825,9 @@ impl Countdown {
 
     /// Arranca o reanuda. Si ya había terminado, vuelve a empezar desde la duración completa.
     pub fn start(&mut self, now: u64) {
+        if !self.is_timer() {
+            return;
+        }
         let remaining = match self.state {
             CountdownState::Running { .. } if self.is_running(now) => return,
             CountdownState::Paused { remaining_ms } if remaining_ms > 0 => remaining_ms,
@@ -822,6 +873,36 @@ impl Countdown {
         }
     }
 
+    /// Lo que se ve en pantalla en el instante `now` con `viewers` espectadores.
+    pub fn shown_text(&self, now: u64, viewers: u64) -> String {
+        match self.mode {
+            CountdownMode::Timer => self.display_text(now),
+            CountdownMode::Clock => {
+                let local = chrono::DateTime::<chrono::Local>::from(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now));
+                self.with_prefix(local.format(self.clock_pattern()).to_string())
+            }
+            CountdownMode::Viewers => self.with_prefix(viewers_text(viewers)),
+        }
+    }
+
+    /// Lo que cambia lo que se ve: el segundo (o el minuto) del reloj, los
+    /// espectadores o el segundo de la cuenta atrás.
+    pub fn shown_key(&self, now: u64, viewers: u64) -> u64 {
+        match self.mode {
+            CountdownMode::Timer => self.remaining_secs(now),
+            CountdownMode::Clock if self.clock_pattern().ends_with("%S") => now / 1000,
+            CountdownMode::Clock => now / 60_000,
+            CountdownMode::Viewers => viewers,
+        }
+    }
+
+    fn clock_pattern(&self) -> &'static str {
+        match self.style.format {
+            CountdownFormat::HoursMinutesSeconds => "%H:%M:%S",
+            _ => "%H:%M",
+        }
+    }
+
     /// Lo que se ve en pantalla en el instante `now`.
     pub fn display_text(&self, now: u64) -> String {
         if self.is_finished(now) && !self.style.end_text.trim().is_empty() {
@@ -832,12 +913,26 @@ impl Countdown {
 
     /// Textos que determinan el tamaño de la caja: la duración completa y el texto final.
     pub fn layout_texts(&self) -> Vec<String> {
+        match self.mode {
+            CountdownMode::Timer => {}
+            CountdownMode::Clock => return vec![self.with_prefix(self.clock_pattern().replace("%H", "00").replace("%M", "00").replace("%S", "00"))],
+            CountdownMode::Viewers => return vec![self.with_prefix(viewers_text(0))],
+        }
         let mut texts = vec![self.with_prefix(self.style.format.format(self.duration_secs))];
         if !self.style.end_text.trim().is_empty() {
             texts.push(self.style.end_text.clone());
         }
         texts
     }
+}
+
+/// Espectadores con al menos cuatro cifras de ancho: con cifras tabulares, la caja
+/// no cambia de tamaño (ni se deforma) al subir o bajar. Los huecos son espacios de cifra.
+fn viewers_text(viewers: u64) -> String {
+    let digits = viewers.to_string();
+    let missing = 4usize.saturating_sub(digits.len());
+    let (left, right) = (missing / 2, missing - missing / 2);
+    format!("{}{digits}{}", "\u{2007}".repeat(left), "\u{2007}".repeat(right))
 }
 
 /// Resolución y fps que se piden a una cámara o capturadora, como «Resolución /
@@ -1178,6 +1273,50 @@ impl ChatBackground {
     }
 }
 
+/// Detalle de color de cada mensaje.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatAccent {
+    #[default]
+    None,
+    /// Un borde alrededor.
+    Border,
+    /// Una barra a la izquierda, como una cita.
+    Bar,
+}
+
+impl ChatAccent {
+    pub const ALL: [ChatAccent; 3] = [ChatAccent::None, ChatAccent::Border, ChatAccent::Bar];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatAccent::None => tr("Ninguno", "None"),
+            ChatAccent::Border => tr("Borde", "Border"),
+            ChatAccent::Bar => tr("Barra", "Bar"),
+        }
+    }
+}
+
+/// Cómo se colocan los mensajes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatLayout {
+    /// En columna: los nuevos entran por abajo.
+    #[default]
+    Column,
+    /// En fila, como una cinta de noticias: los nuevos entran por la derecha.
+    Ticker,
+}
+
+impl ChatLayout {
+    pub const ALL: [ChatLayout; 2] = [ChatLayout::Column, ChatLayout::Ticker];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatLayout::Column => tr("Columna", "Column"),
+            ChatLayout::Ticker => tr("Cinta", "Ticker"),
+        }
+    }
+}
+
 /// Fuente «Chat». Las medidas van en píxeles de lienzo.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1199,6 +1338,9 @@ pub struct ChatFeed {
     pub bg_radius: f32,
     /// Separación entre mensajes.
     pub gap: f32,
+    pub accent: ChatAccent,
+    pub accent_rgb: u32,
+    pub layout: ChatLayout,
 }
 
 impl Default for ChatFeed {
@@ -1216,6 +1358,9 @@ impl Default for ChatFeed {
             bg_opacity: 0.8,
             bg_radius: 14.0,
             gap: 8.0,
+            accent: ChatAccent::None,
+            accent_rgb: 0xA855F7,
+            layout: ChatLayout::Column,
         }
     }
 }
@@ -1225,7 +1370,7 @@ pub type ChatPreset = fn(ChatFeed) -> ChatFeed;
 
 impl ChatFeed {
     /// Estilos listos para usar, con su nombre.
-    pub const PRESETS: [(&'static str, ChatPreset); 4] = [
+    pub const PRESETS: [(&'static str, ChatPreset); 10] = [
         ("Burbujas", |base| base),
         ("Panel", |base| ChatFeed { background: ChatBackground::Panel, bg_opacity: 0.65, bg_radius: 20.0, gap: 10.0, ..base }),
         ("Transparente", |base| ChatFeed { background: ChatBackground::None, shadow: true, gap: 4.0, ..base }),
@@ -1237,6 +1382,46 @@ impl ChatFeed {
             bg_radius: 18.0,
             ..base
         }),
+        ("Píldora", |base| ChatFeed { bg_radius: 999.0, bg_opacity: 0.72, gap: 10.0, ..base }),
+        ("Cristal", |base| ChatFeed {
+            bg_rgb: 0xFFFFFF,
+            bg_opacity: 0.14,
+            bg_radius: 18.0,
+            shadow: true,
+            accent: ChatAccent::Border,
+            accent_rgb: 0x8E93A6,
+            ..base
+        }),
+        ("Neón", |base| ChatFeed {
+            name_rgb: Some(0x22E6FF),
+            bg_rgb: 0x07060F,
+            bg_opacity: 0.85,
+            bg_radius: 16.0,
+            accent: ChatAccent::Border,
+            accent_rgb: 0xFF2BD6,
+            ..base
+        }),
+        ("Synthwave", |base| ChatFeed {
+            rgb: 0xF6E8FF,
+            name_rgb: Some(0xFFD319),
+            bg_rgb: 0x2B0B4F,
+            bg_opacity: 0.86,
+            bg_radius: 10.0,
+            accent: ChatAccent::Bar,
+            accent_rgb: 0xFF6AD5,
+            ..base
+        }),
+        ("GTA VI", |base| ChatFeed {
+            font: CountdownFont::Rounded,
+            name_rgb: Some(0xFFB648),
+            bg_rgb: 0x170A1F,
+            bg_opacity: 0.88,
+            bg_radius: 6.0,
+            accent: ChatAccent::Bar,
+            accent_rgb: 0xFF3E9A,
+            ..base
+        }),
+        ("Cinta", |base| ChatFeed { layout: ChatLayout::Ticker, bg_radius: 999.0, bg_opacity: 0.72, gap: 12.0, ..base }),
     ];
 
     /// La fuente con un estilo de `PRESETS`. Conserva las plataformas, el tamaño
@@ -1398,7 +1583,7 @@ impl SourceKind {
             SourceKind::Video { .. } => tr("Vídeo", "Video"),
             SourceKind::Color { .. } => "Color",
             SourceKind::Text { .. } => tr("Texto", "Text"),
-            SourceKind::Countdown(_) => tr("Cuenta atrás", "Countdown"),
+            SourceKind::Countdown(c) => c.mode.label(),
             SourceKind::Chat(_) => tr("Chat individual", "Chat message"),
             SourceKind::ChatFeed(_) => "Chat",
             SourceKind::Browser(_) => tr("Navegador", "Browser"),
@@ -3052,6 +3237,23 @@ mod countdown_tests {
         assert_eq!(c.state, CountdownState::Stopped);
         assert_eq!(c.style, CountdownStyle::default());
         assert!(c.auto_start && c.auto_reset, "activadas por defecto");
+    }
+
+    #[core::prelude::v1::test]
+    fn clock_and_viewers_keep_their_box() {
+        let clock = Countdown::clock();
+        assert_eq!(clock.layout_texts(), vec!["00:00".to_string()]);
+        assert_eq!(clock.shown_text(0, 0).chars().count(), 5);
+        let mut clock = clock;
+        clock.on_shown(1_000);
+        assert_eq!(clock.state, CountdownState::Stopped, "un reloj no se pone en marcha");
+        assert_eq!(clock.shown_key(59_999, 0), clock.shown_key(0, 0), "sin segundos, cambia cada minuto");
+        let viewers = Countdown::viewers();
+        let width = |text: String| text.chars().count();
+        assert_eq!(width(viewers.shown_text(0, 7)), width(viewers.layout_texts()[0].clone()));
+        assert_eq!(width(viewers.shown_text(0, 1234)), width(viewers.layout_texts()[0].clone()));
+        assert!(viewers.shown_text(0, 42).contains("42"));
+        assert_eq!(SourceKind::Countdown(Countdown::clock()).type_label(), "Reloj");
     }
 
     #[core::prelude::v1::test]

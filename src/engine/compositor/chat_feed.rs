@@ -6,7 +6,7 @@
 //! prepara como mucho una imagen por `STEP`: los que llegan mientras tanto entran juntos.
 
 use super::*;
-use crate::config::{ChatBackground, ChatFeed, Platform};
+use crate::config::{ChatAccent, ChatBackground, ChatFeed, ChatLayout, Platform};
 use crate::i18n::{is_english, tr};
 use platform::cg::Bitmap;
 use platform::consts::NSFontDescriptorSystemDesignMonospaced;
@@ -113,7 +113,10 @@ impl Feed {
         self.urgent |= self.stale && (changed || arrived) && column.is_some_and(|c| c.lost(messages));
         // Al cambiar el idioma, los de ejemplo se rehacen aunque no llegue nada.
         self.urgent |= self.job.is_none() && column.is_some_and(|c| c.sample && c.english != is_english());
-        let pause = column.map_or(Duration::ZERO, |c| STEP + READ.mul_f32((c.entering / c.size.1.max(1) as f32).min(1.0)));
+        let pause = column.map_or(Duration::ZERO, |c| {
+            let span = if c.style.layout == ChatLayout::Ticker { c.size.0 } else { c.size.1 };
+            STEP + READ.mul_f32((c.entering / span.max(1) as f32).min(1.0))
+        });
         let due = self.urgent || (self.stale && self.since.elapsed() >= pause);
         if due && self.job.is_none() && !self.moving && self.size.0 > 0 && self.size.1 > 0 {
             (self.stale, self.urgent) = (false, false);
@@ -154,6 +157,7 @@ impl Feed {
         let (mut x, mut y) = (source.x.round(), source.y.round());
         let (mut w, mut h) = (source.w.round(), source.h.round());
         if style.background == ChatBackground::Panel {
+            let border = if style.accent == ChatAccent::Border { (style.size * 0.08).round().max(2.0) } else { 0.0 };
             layers.push(Layer {
                 content: LayerContent::Color(style.bg_rgb),
                 x,
@@ -163,7 +167,7 @@ impl Feed {
                 opacity: source.opacity * style.bg_opacity,
                 region: FULL_REGION,
                 fx: LayerFx {
-                    shape: Some(Shape { w, h, radius: style.bg_radius, border: 0.0, border_rgb: 0 }),
+                    shape: Some(Shape { w, h, radius: style.bg_radius, border, border_rgb: style.accent_rgb }),
                     ..LayerFx::default()
                 },
             });
@@ -183,6 +187,36 @@ impl Feed {
             return;
         }
         let (iw, ih) = (image.buffer.width() as f32, image.buffer.height() as f32);
+        if style.layout == ChatLayout::Ticker {
+            // Igual que la columna, pero de lado: los nuevos entran por la derecha.
+            let right = x + w;
+            let left = right - iw + column.entering * (1.0 - entered);
+            let stay = iw - column.entering;
+            let top = (y + (h - ih) / 2.0).round();
+            let (from_y, to_y) = ((y - top).max(0.0), (y + h - top).min(ih));
+            let parts = if entered < 1.0 {
+                [(0.0, column.leaving, 1.0 - entered), (column.leaving, stay, 1.0), (stay, iw, entered)]
+            } else {
+                [(column.leaving, iw, 1.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)]
+            };
+            for (from, to, opacity) in parts {
+                let (from, to) = (from.max(x - left), to.min(right - left));
+                if to <= from || to_y <= from_y {
+                    continue;
+                }
+                layers.push(Layer {
+                    content: LayerContent::Frame(LayerFrame::Raster(image.clone())),
+                    x: left + from,
+                    y: top + from_y,
+                    w: to - from,
+                    h: to_y - from_y,
+                    opacity: source.opacity * opacity,
+                    region: [from / iw, from_y / ih, to / iw, to_y / ih],
+                    fx: LayerFx::default(),
+                });
+            }
+            return;
+        }
         let bottom = y + h;
         let top = bottom - ih + column.entering * (1.0 - entered);
         let stay = ih - column.entering;
@@ -234,7 +268,10 @@ fn build(
     };
     let shown = shown.filter(|(_, was_sample)| *was_sample == sample).map(|(keys, _)| keys);
     let newest = shown.as_ref().map(|keys| keys.iter().copied().max().unwrap_or(0));
-    let (width, limit, gap) = (size.0 as usize, size.1 as usize, style.gap.round() as usize);
+    // En la cinta, cada mensaje cabe en tres cuartos de la fila y se cuentan anchos en vez de altos.
+    let ticker = style.layout == ChatLayout::Ticker;
+    let (width, gap) = (size.0 as usize, style.gap.round() as usize);
+    let (card_width, limit) = if ticker { ((width as f64 * 0.75).max(1.0), width) } else { (width as f64, size.1 as usize) };
 
     // Del más nuevo al más antiguo: los que caben y, si entra alguno, los que se van.
     let (mut column, mut rows, mut keys) = (Vec::new(), Vec::new(), Vec::new());
@@ -251,14 +288,14 @@ fn build(
             Some(i) => cache.swap_remove(i),
             None => {
                 let logo = if style.logos { logos.get(message.platform) } else { None };
-                let image = message_card(message, &style, width as f64, logo).and_then(|card| {
+                let image = message_card(message, &style, card_width, logo).and_then(|card| {
                     Bitmap::draw(card.size.0 as usize, card.size.1 as usize, |ctx| paint_card(ctx, &card))
                 });
                 Row { message: message.clone(), image: image.map(Arc::new) }
             }
         };
         if let Some(image) = row.image.clone() {
-            let h = image.height().min(limit);
+            let h = if ticker { image.width() } else { image.height() }.min(limit);
             full |= !keys.is_empty() && height + h > limit;
             if !full {
                 height += h + gap;
@@ -275,7 +312,7 @@ fn build(
             break;
         }
     }
-    let buffer = stack(&column, width, height + leaving, gap);
+    let buffer = if ticker { strip(&column, height + leaving, gap) } else { stack(&column, width, height + leaving, gap) };
     Column { style, size, buffer, leaving: leaving as f32, entering: entering as f32, keys, sample, english, rows }
 }
 
@@ -302,6 +339,31 @@ fn stack(rows: &[(Arc<Bitmap>, usize)], width: usize, height: usize, gap: usize)
     Some(buffer.into_shared())
 }
 
+/// Una imagen con las de `items` en fila, la primera a la derecha del todo y
+/// todas centradas en vertical. `items` lleva el ancho de cada una.
+fn strip(items: &[(Arc<Bitmap>, usize)], width: usize, gap: usize) -> Option<PixelBuffer> {
+    let height = items.iter().map(|(image, _)| image.height()).max()?;
+    let pool = BufferPool::new(width as u32, height as u32, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709)?;
+    let mut buffer = pool.next_mut()?;
+    {
+        let mut lock = buffer.lock()?;
+        let plane = lock.plane_mut(0)?;
+        plane.data.fill(0);
+        let mut right = width;
+        for (image, w) in items {
+            let left = right.checked_sub(*w)?;
+            let top = (height - image.height()) / 2;
+            for y in 0..image.height() {
+                let row = &image.row(y)?[..*w * 4];
+                let start = (top + y) * plane.stride + left * 4;
+                plane.data.get_mut(start..start + row.len())?.copy_from_slice(row);
+            }
+            right = left.saturating_sub(gap);
+        }
+    }
+    Some(buffer.into_shared())
+}
+
 /// Un mensaje: el logo de su plataforma, el nombre y el texto seguido, en líneas
 /// de como mucho `width` píxeles.
 fn message_card(message: &ChatMessage, style: &ChatFeed, width: f64, logo: Option<CFRetained<CGImage>>) -> Option<Card> {
@@ -318,10 +380,22 @@ fn message_card(message: &ChatMessage, style: &ChatFeed, width: f64, logo: Optio
         None => (style.rgb, style.name_rgb.unwrap_or(chat.color)),
     };
     let shadow = if style.shadow && chat.background.is_none() { size * 0.2 } else { 0.0 };
-    // Sin fondo, sólo el hueco para que la sombra no se corte.
-    let (pad_x, pad_y) = match fill {
-        Some(_) => ((size * 0.5).round(), (size * 0.32).round()),
-        None => (shadow.ceil(), (shadow * 0.75).ceil()),
+    // El panel lleva el borde él solo.
+    let accent = match style.accent {
+        ChatAccent::Border if style.background == ChatBackground::Panel => ChatAccent::None,
+        accent => accent,
+    };
+    let stroke = (size * 0.08).round().max(2.0);
+    // Sin fondo ni borde, sólo el hueco para que la sombra no se corte.
+    let (pad_x, pad_y) = match (fill, accent) {
+        (Some(_), _) | (None, ChatAccent::Border) => ((size * 0.5).round(), (size * 0.32).round()),
+        _ => (shadow.ceil(), (shadow * 0.75).ceil()),
+    };
+    // La barra va delante del contenido.
+    let bar = (size * 0.14).round().max(3.0);
+    let left = match accent {
+        ChatAccent::Bar => pad_x + bar + (size * 0.35).round(),
+        _ => pad_x,
     };
     let design = match style.font {
         CountdownFont::System => None,
@@ -338,24 +412,33 @@ fn message_card(message: &ChatMessage, style: &ChatFeed, width: f64, logo: Optio
     let lead = name_x + name_w + (size * 0.12).round();
 
     let (text, emotes) = chat_text(chat);
-    let inner = (width - pad_x * 2.0).max(size);
+    let inner = (width - left - pad_x).max(size);
     let mut lines = chat_lines(&format!("{LEAD} {text}"), size, inner, lead, |text| line_block(text, &font, text_rgb));
     let first = lines.first_mut()?;
     first.height = first.height.max(name_h).max(if logo.is_some() { logo_size } else { 0.0 });
     let first = first.height;
-    let w = (lines.iter().map(|line| line.width).fold(0.0, f64::max) + pad_x * 2.0).min(width).ceil();
+    let w = (lines.iter().map(|line| line.width).fold(0.0, f64::max) + left + pad_x).min(width).ceil();
     let h = (lines.iter().map(|line| line.height).sum::<f64>() + pad_y * 2.0).ceil();
 
-    let fills = fill.map(|(rgb, alpha)| Fill::whole((w, h), rgb, alpha, style.bg_radius as f64));
-    let mut card = Card { size: (w, h), fills: fills.into_iter().collect(), images: Vec::new(), texts: Vec::new(), shadow };
+    let radius = style.bg_radius as f64;
+    let mut fills: Vec<_> = fill.map(|(rgb, alpha)| Fill::whole((w, h), rgb, alpha, radius)).into_iter().collect();
+    match accent {
+        ChatAccent::Border => fills.push(Fill::border((w, h), style.accent_rgb, stroke, radius)),
+        ChatAccent::Bar => {
+            let rect = CGRect::new(CGPoint::new(pad_x, pad_y), CGSize::new(bar, (h - pad_y * 2.0).max(bar)));
+            fills.push(Fill { rect, rgb: style.accent_rgb, alpha: 1.0, radius: bar / 2.0, stroke: 0.0 });
+        }
+        ChatAccent::None => {}
+    }
+    let mut card = Card { size: (w, h), fills, images: Vec::new(), texts: Vec::new(), shadow };
     // Centrados en la primera línea.
-    let at = |x: f64, height: f64| CGPoint::new(pad_x + x, h - pad_y - ((first - height) / 2.0).round() - height);
+    let at = |x: f64, height: f64| CGPoint::new(left + x, h - pad_y - ((first - height) / 2.0).round() - height);
     if let Some(logo) = logo {
         let area = CGRect::new(at(0.0, logo_size), CGSize::new(logo_size, logo_size));
         card.images.push(CardImage::contained(logo, area));
     }
     card.texts.extend(name.map(|name| (name, at(name_x, name_h))));
-    card.add_lines(lines, emotes, pad_x, pad_y);
+    card.add_lines(lines, emotes, left, pad_y);
     Some(card)
 }
 
@@ -448,6 +531,20 @@ mod tests {
         assert_eq!(next(None, &style, &messages, true).keys, [40]);
         style.platforms = crate::config::ChatPlatforms::Twitch;
         assert_eq!(next(None, &style, &messages, true).keys.first(), Some(&39));
+    }
+
+    #[test]
+    fn ticker_lays_messages_side_by_side() {
+        let style = ChatFeed { layout: ChatLayout::Ticker, accent: ChatAccent::Bar, ..ChatFeed::default() };
+        let column = next(None, &style, &twitch(1..40), true);
+        assert_eq!(column.keys.first(), Some(&39), "el último, a la derecha");
+        assert!(column.keys.len() >= 2 && column.keys.len() < 10, "sólo los que caben: {:?}", column.keys);
+        let buffer = column.buffer.as_ref().expect("imagen");
+        assert!(buffer.width() as usize <= 400 + 8 && buffer.height() < 120, "una fila: {}×{}", buffer.width(), buffer.height());
+        // Un mensaje más entra por la derecha.
+        let more = next(Some(column), &style, &twitch(1..41), true);
+        assert_eq!(more.keys.first(), Some(&40));
+        assert!(more.entering > 0.0);
     }
 
     #[test]

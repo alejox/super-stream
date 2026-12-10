@@ -700,6 +700,8 @@ impl MainView {
         };
         if *slot != count {
             *slot = count;
+            let v = &self.viewers;
+            self.engine.set_viewers([v.twitch, v.youtube, v.kick].into_iter().flatten().sum());
             cx.notify();
         }
     }
@@ -1276,7 +1278,7 @@ impl MainView {
         let countdowns: Vec<(u64, bool)> = self
             .program_sources()
             .filter_map(|s| match &s.kind {
-                SourceKind::Countdown(c) => Some((s.id, c.is_running(now))),
+                SourceKind::Countdown(c) if c.is_timer() => Some((s.id, c.is_running(now))),
                 _ => None,
             })
             .collect();
@@ -3701,7 +3703,11 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::Video { .. } => AppIcon::Film.icon(),
         SourceKind::Color { .. } => Icon::new(IconName::Palette),
         SourceKind::Text { .. } => AppIcon::Type.icon(),
-        SourceKind::Countdown(_) => AppIcon::Timer.icon(),
+        SourceKind::Countdown(c) => match c.mode {
+            crate::config::CountdownMode::Timer => AppIcon::Timer.icon(),
+            crate::config::CountdownMode::Clock => lucide("clock"),
+            crate::config::CountdownMode::Viewers => lucide("eye"),
+        },
         SourceKind::Chat(_) => AppIcon::MessageSquare.icon(),
         SourceKind::ChatFeed(_) => AppIcon::MessagesSquare.icon(),
         SourceKind::Browser(_) => lucide("globe"),
@@ -3851,6 +3857,8 @@ impl Dock {
                     .item(item(tr("Texto", "Text"), AppIcon::Type.icon(), dialogs::NewSource::Text))
                     .item(item("Color", Icon::new(IconName::Palette), dialogs::NewSource::Color))
                     .item(item(tr("Cuenta atrás", "Countdown"), AppIcon::Timer.icon(), dialogs::NewSource::Countdown))
+                    .item(item(tr("Reloj", "Clock"), lucide("clock"), dialogs::NewSource::Clock))
+                    .item(item(tr("Espectadores", "Viewers"), lucide("eye"), dialogs::NewSource::Viewers))
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))
                     .item(item(tr("Chat individual", "Chat message"), AppIcon::MessageSquare.icon(), dialogs::NewSource::Chat))
                     .item(item(tr("Alertas de Twitch", "Twitch alerts"), super::twitch_glyph(), dialogs::NewSource::TwitchAlerts))
@@ -3896,7 +3904,7 @@ impl Dock {
             let visible = source.layout(editing).visible;
             let dim = if visible { theme.foreground } else { theme.muted_foreground };
             let countdown = match &source.kind {
-                SourceKind::Countdown(c) => Some((c.is_running(now), c.state == CountdownState::Stopped)),
+                SourceKind::Countdown(c) if c.is_timer() => Some((c.is_running(now), c.state == CountdownState::Stopped)),
                 _ => None,
             };
             let dragged = DraggedSource { id, row: ix, name: source.name.clone().into(), icon: source_icon(&source.kind) };

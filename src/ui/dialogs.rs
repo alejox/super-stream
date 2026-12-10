@@ -3,7 +3,7 @@
 use super::main_view::{Devices, MainView};
 use super::{AppIcon, palette, parse_hex_color};
 use crate::config::{
-    BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
+    BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatAccent, ChatBackground, ChatFeed, ChatLayout, ChatPlatforms, ChatPreset, Countdown, CountdownMode,
     CameraAudio, CameraMode, CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SourceKind,
     TwitchAlertStyle, now_ms,
 };
@@ -39,6 +39,8 @@ pub enum NewSource {
     Text,
     Color,
     Countdown,
+    Clock,
+    Viewers,
     ChatFeed,
     Chat,
     Browser,
@@ -71,6 +73,13 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         NewSource::Countdown => {
             let id = m.add_source(tr("Cuenta atrás", "Countdown").into(), SourceKind::Countdown(Countdown::default()), cx);
             // La caja pasa de la estimación al tamaño real del texto, centrada.
+            m.countdown_actual_size(id, cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::Clock | NewSource::Viewers => {
+            let countdown = if kind == NewSource::Clock { Countdown::clock() } else { Countdown::viewers() };
+            let name = countdown.mode.label().into();
+            let id = m.add_source(name, SourceKind::Countdown(countdown), cx);
             m.countdown_actual_size(id, cx);
             edit_source(m, id, window, cx);
         }
@@ -485,6 +494,7 @@ struct ChatFields {
     bg_rgb: Entity<InputState>,
     bg_radius: Entity<InputState>,
     bg_opacity: Entity<SliderState>,
+    accent_rgb: Entity<InputState>,
 }
 
 impl ChatFields {
@@ -506,6 +516,7 @@ impl ChatFields {
         };
         color(&self.rgb, &mut feed.rgb);
         color(&self.bg_rgb, &mut feed.bg_rgb);
+        color(&self.accent_rgb, &mut feed.accent_rgb);
         if let Some(rgb) = &mut feed.name_rgb {
             color(&self.name_rgb, rgb);
         }
@@ -686,6 +697,7 @@ impl SourceEditor {
                     bg_rgb: field(format!("#{:06X}", feed.bg_rgb), "#RRGGBB", cx),
                     bg_radius: field(format!("{:.0}", feed.bg_radius), "0", cx),
                     bg_opacity,
+                    accent_rgb: field(format!("#{:06X}", feed.accent_rgb), "#RRGGBB", cx),
                 });
             }
             SourceKind::TwitchAlerts(style) => {
@@ -1128,6 +1140,7 @@ impl SourceEditor {
             (&fields.gap, format!("{:.0}", feed.gap)),
             (&fields.bg_rgb, format!("#{:06X}", feed.bg_rgb)),
             (&fields.bg_radius, format!("{:.0}", feed.bg_radius)),
+            (&fields.accent_rgb, format!("#{:06X}", feed.accent_rgb)),
         ] {
             state.update(cx, |s, cx| s.set_value(value, window, cx));
         }
@@ -1173,7 +1186,20 @@ impl SourceEditor {
                     .when(!connected, |el| el.child(unit(tr("Conecta Twitch o YouTube en Ajustes → Emisión.", "Connect Twitch or YouTube in Settings → Stream.")))),
                 app,
             ),
-            row(tr("Estilo", "Style"), h_flex().debug_selector(|| "chat-presets".into()).gap_1().children(presets), app),
+            row(tr("Estilo", "Style"), h_flex().debug_selector(|| "chat-presets".into()).flex_wrap().gap_1().children(presets), app),
+            row(
+                tr("Orden", "Layout"),
+                TabBar::new("chat-layout")
+                    .segmented()
+                    .small()
+                    .selected_index(ChatLayout::ALL.iter().position(|l| *l == feed.layout).unwrap_or(0))
+                    .children(ChatLayout::ALL.map(|l| Tab::new().label(l.label())))
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        let layout = ChatLayout::ALL[*ix];
+                        this.update_chat(|feed| feed.layout = layout, cx);
+                    })),
+                app,
+            ),
             row(
                 tr("Letra", "Font"),
                 h_flex().gap_2().child(font).child(div().w(px(110.)).flex_none().child(Input::new(&f.size).suffix(unit("px")))),
@@ -1223,6 +1249,24 @@ impl SourceEditor {
                             )
                             .child(Input::new(&f.bg_radius).prefix(unit(tr("Radio", "Radius"))).suffix(unit("px")))
                     }),
+                app,
+            ),
+            row(
+                tr("Acento", "Accent"),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        TabBar::new("chat-accent")
+                            .segmented()
+                            .small()
+                            .selected_index(ChatAccent::ALL.iter().position(|a| *a == feed.accent).unwrap_or(0))
+                            .children(ChatAccent::ALL.map(|a| Tab::new().label(a.label())))
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                let accent = ChatAccent::ALL[*ix];
+                                this.update_chat(|feed| feed.accent = accent, cx);
+                            })),
+                    )
+                    .when(feed.accent != ChatAccent::None, |el| el.child(color_input(&f.accent_rgb, app))),
                 app,
             ),
             row(tr("Separación", "Spacing"), div().w(px(110.)).child(Input::new(&f.gap).suffix(unit("px"))), app),
@@ -1882,7 +1926,10 @@ impl SourceEditor {
             )
         });
         let style = &c.style;
-        vec![
+        let timer = c.is_timer();
+        let mut rows = Vec::new();
+        if timer {
+            rows.extend([
             row(
                 tr("Duración", "Duration"),
                 v_flex()
@@ -1952,19 +1999,25 @@ impl SourceEditor {
                     ),
                 app,
             ),
-            row(tr("Texto antes", "Text before"), Input::new(&f.prefix), app),
-            row(tr("Al terminar", "When finished"), Input::new(&f.end_text), app),
-            row(
+            ]);
+        }
+        rows.push(row(tr("Texto antes", "Text before"), Input::new(&f.prefix), app));
+        if timer {
+            rows.push(row(tr("Al terminar", "When finished"), Input::new(&f.end_text), app));
+        }
+        let formats = match c.mode {
+            CountdownMode::Timer => CountdownFormat::ALL.map(|v| (v.label(), v)).to_vec(),
+            CountdownMode::Clock => vec![("HH:MM", CountdownFormat::Auto), ("HH:MM:SS", CountdownFormat::HoursMinutesSeconds)],
+            CountdownMode::Viewers => Vec::new(),
+        };
+        if !formats.is_empty() {
+            rows.push(row(
                 tr("Formato", "Format"),
-                countdown_picker(
-                    "countdown-format",
-                    editor.clone(),
-                    CountdownFormat::ALL.map(|v| (v.label(), v)).to_vec(),
-                    style.format,
-                    |c, v| c.style.format = v,
-                ),
+                countdown_picker("countdown-format", editor.clone(), formats, style.format, |c, v| c.style.format = v),
                 app,
-            ),
+            ));
+        }
+        rows.extend([
             row(
                 tr("Letra", "Font"),
                 h_flex()
@@ -2023,7 +2076,8 @@ impl SourceEditor {
                     }),
                 app,
             ),
-        ]
+        ]);
+        rows
     }
 }
 
@@ -2047,6 +2101,10 @@ fn chat_preset_label(name: &'static str) -> &'static str {
         "Burbujas" => tr("Burbujas", "Bubbles"),
         "Transparente" => tr("Transparente", "Transparent"),
         "Claro" => tr("Claro", "Light"),
+        "Píldora" => tr("Píldora", "Pill"),
+        "Cristal" => tr("Cristal", "Glass"),
+        "Neón" => tr("Neón", "Neon"),
+        "Cinta" => tr("Cinta", "Ticker"),
         other => other,
     }
 }
