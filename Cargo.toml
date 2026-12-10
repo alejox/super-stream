@@ -64,7 +64,9 @@ opt-level = 0
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-strip = true
+# Sin la información de depuración, pero con los nombres de las funciones: si la
+# app se cierra por un fallo, la traza del registro dice dónde fue.
+strip = "debuginfo"
 
 [dev-dependencies]
 superstream-core = { path = "crates/core", features = ["test-support"] }
