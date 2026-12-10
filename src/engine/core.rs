@@ -344,6 +344,8 @@ struct Inner {
     /// Alguien usa los frames (preview visible, emisión o grabación).
     consuming: Arc<AtomicBool>,
     captures: Mutex<HashMap<CaptureKey, CaptureEntry>>,
+    /// Vídeos y sonidos que también suenan por el monitoreo (los disparados).
+    monitored_media: Mutex<Vec<String>>,
     /// Audio de las capturadoras que se ven (ver `SourceAudio`).
     source_audio: Mutex<Vec<SourceAudio>>,
     /// Pantallas, ventanas y cámaras visibles en las demás escenas. En directo
@@ -490,6 +492,10 @@ impl Inner {
         let mut captures = self.captures.lock();
         let unused: Vec<CaptureKey> = captures.keys().filter(|key| !needed.contains(key)).cloned().collect();
         let removed: Vec<CaptureEntry> = unused.iter().filter_map(|key| captures.remove(key)).collect();
+        // Que el monitoreo se cierre ya, aunque la captura tarde en soltarse.
+        for video in removed.iter().filter_map(|entry| entry.video.as_ref()) {
+            video.audio.set_monitor(false);
+        }
         if !removed.is_empty() {
             // Cerrar una cámara o una captura puede tardar: nunca en el hilo de
             // composición (al acabar una transición) ni en el de la interfaz.
@@ -529,6 +535,7 @@ impl Inner {
             }
             control.audio.set_muted(muted);
             control.looping.store(looping, Ordering::Relaxed);
+            control.audio.set_monitor(self.monitored_media.lock().contains(path));
         }
         self.sync_source_audio(&sources);
         // El render lee una instantánea inmutable, incluso mientras se abre una captura nueva.
@@ -609,6 +616,7 @@ impl Engine {
             preview_canvases: Mutex::new([true, false]),
             consuming: Arc::new(AtomicBool::new(true)),
             captures: Mutex::new(HashMap::new()),
+            monitored_media: Mutex::default(),
             standby: Mutex::new(standby_captures(&config.scenes, vertical.is_some())),
             capture_slots: Mutex::default(),
             audio_sessions: Mutex::new(AudioSessions::default()),
@@ -702,6 +710,12 @@ impl Engine {
     /// de la misma), el cambio se hace con la transición configurada.
     pub fn set_scene(&self, scene: &Scene) {
         self.set_program(scene, None);
+    }
+
+    /// Vídeos y sonidos (por ruta) que también suenan por la salida de
+    /// monitoreo; se aplica en el siguiente `set_program`.
+    pub fn set_monitored_media(&self, paths: Vec<String>) {
+        *self.inner.monitored_media.lock() = paths;
     }
 
     /// La escena y, encima de ella y de cualquier transición, la capa global:

@@ -975,6 +975,16 @@ impl MainView {
     /// fuentes disparadas a la vista (y los vídeos disparados, sin bucle).
     fn push_program(&self) {
         let overlay = self.config.overlay();
+        // Lo disparado con audio se oye también en el monitoreo (auriculares).
+        let monitored = self
+            .program_sources()
+            .filter(|s| self.triggered.contains_key(&s.id))
+            .filter_map(|s| match &s.kind {
+                SourceKind::Video { path, muted: false, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        self.engine.set_monitored_media(monitored);
         if self.triggered.is_empty() {
             return self.engine.set_program(self.config.active_scene(), overlay);
         }
