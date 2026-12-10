@@ -74,6 +74,7 @@ impl Chat {
             super_chat: None,
             emotes: Vec::new(),
             avatar: None,
+            channel: None,
         };
         let queued = self.queued(TwitchAlertEvent::Resubscription, &message, true);
         if !message.author.is_empty() {

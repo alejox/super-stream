@@ -178,6 +178,8 @@ pub struct MainView {
     pub twitch: Entity<Twitch>,
     /// Sesión de YouTube: inicio de sesión y chat.
     pub youtube: Entity<YouTube>,
+    /// Kick y otros canales de Twitch (Ajustes → Chat).
+    pub channels: Entity<super::channels::Channels>,
     /// Mensaje del chat que se muestra ahora en el directo.
     pub chat_highlight: Option<crate::config::ChatHighlight>,
     /// Lienzo que se edita en el preview (ver `editing_canvas`).
@@ -230,6 +232,8 @@ pub struct Ticker;
 pub struct Viewers {
     pub twitch: Option<u64>,
     pub youtube: Option<u64>,
+    /// Tu canal de Kick (Ajustes → Chat, con alertas).
+    pub kick: Option<u64>,
 }
 
 
@@ -290,7 +294,8 @@ impl MainView {
         let weak = cx.weak_entity();
         let chat = cx.new(|cx| Chat::new(weak.clone(), engine.clone(), &config, cx));
         let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone()));
-        let youtube = cx.new(|_| YouTube::new(weak, chat.clone()));
+        let youtube = cx.new(|_| YouTube::new(weak.clone(), chat.clone()));
+        let channels = cx.new(|_| super::channels::Channels::new(weak, chat.clone(), twitch.clone()));
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
         let live_signal = cx.new(|_| Ticker);
@@ -321,6 +326,7 @@ impl MainView {
             chat,
             twitch,
             youtube,
+            channels,
             chat_highlight: None,
             editing: Canvas::Main,
             viewers: Viewers::default(),
@@ -672,6 +678,7 @@ impl MainView {
         let slot = match platform {
             Platform::Twitch => &mut self.viewers.twitch,
             Platform::YouTube => &mut self.viewers.youtube,
+            Platform::Kick => &mut self.viewers.kick,
             _ => return,
         };
         if *slot != count {
@@ -705,6 +712,7 @@ impl MainView {
     pub fn chat_settings_changed(&mut self, cx: &mut Context<Self>) {
         let settings = self.config.chat.clone();
         self.chat.update(cx, |c, _| c.set_settings(&settings));
+        self.channels.update(cx, |c, cx| c.sync(&settings.channels, cx));
         self.settings_changed(cx);
     }
 
@@ -2018,6 +2026,11 @@ impl Shell {
         let handle = window.window_handle();
         twitch.update(cx, |t, cx| t.start(twitch_account, handle, cx));
         youtube.update(cx, |y, cx| y.start(youtube_account, handle, cx));
+        let (channels, wanted) = {
+            let m = main.read(cx);
+            (m.channels.clone(), m.config.chat.channels.clone())
+        };
+        channels.update(cx, |c, cx| c.sync(&wanted, cx));
         let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
         let _subs = vec![
@@ -4815,8 +4828,9 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
                     .child(Icon::new(IconName::Eye).xsmall().text_color(muted))
                     .when_some(viewers.twitch, |el, n| el.child(count(Platform::Twitch, n)))
                     .when_some(viewers.youtube, |el, n| el.child(count(Platform::YouTube, n)))
+                    .when_some(viewers.kick, |el, n| el.child(count(Platform::Kick, n)))
                     .tooltip(move |window, cx| {
-                        let total = viewers.twitch.unwrap_or(0) + viewers.youtube.unwrap_or(0);
+                        let total = viewers.twitch.unwrap_or(0) + viewers.youtube.unwrap_or(0) + viewers.kick.unwrap_or(0);
                         Tooltip::new(trf!("Espectadores en directo: {}", "Live viewers: {}", format_count(total)))
                             .build(window, cx)
                     }),

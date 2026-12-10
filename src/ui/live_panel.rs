@@ -1362,6 +1362,7 @@ mod tests {
                 super_chat: None,
                 emotes: Vec::new(),
                 avatar: None,
+                channel: None,
             })
         };
         // (El historial está lleno: se cuentan sólo los mensajes de estos autores.)

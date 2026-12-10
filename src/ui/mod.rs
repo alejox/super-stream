@@ -10,6 +10,7 @@ mod marketplace;
 mod measured;
 mod meters;
 mod settings;
+mod channels;
 mod chat;
 mod live_panel;
 mod twitch;

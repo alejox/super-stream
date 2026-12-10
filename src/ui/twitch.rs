@@ -676,7 +676,7 @@ impl Twitch {
 
     /// Borra (marca como eliminados) mensajes de Twitch.
     fn mark_deleted(&mut self, matches: impl Fn(&combined::Message) -> bool + 'static, cx: &mut Context<Self>) {
-        self.chat.update(cx, |c, cx| c.mark_deleted(|m| m.platform == Platform::Twitch && matches(m), cx));
+        self.chat.update(cx, |c, cx| c.mark_deleted(|m| m.platform == Platform::Twitch && m.channel.is_none() && matches(m), cx));
     }
 
     /// Envía un mensaje al chat o ejecuta un comando («/ban», «/slow»…).
@@ -845,7 +845,7 @@ impl Twitch {
     }
 
     /// Descarga la imagen de una insignia la primera vez que aparece.
-    fn ensure_badge(&mut self, key: &BadgeKey, cx: &mut Context<Self>) {
+    pub(super) fn ensure_badge(&mut self, key: &BadgeKey, cx: &mut Context<Self>) {
         if self.badge_images.contains_key(key) || self.badge_pending.contains(key) {
             return;
         }
@@ -1020,7 +1020,7 @@ async fn run_login(
 }
 
 /// El evento del directo que cuenta un mensaje (suscripción, raid, bits…), si alguno.
-fn stream_event(message: &ChatMessage) -> Option<crate::config::StreamEventInfo> {
+pub(super) fn stream_event(message: &ChatMessage) -> Option<crate::config::StreamEventInfo> {
     use crate::config::StreamEvent;
     let event = match message.notice.as_ref()?.0 {
         NoticeKind::Subscription { renewal: false } => StreamEvent::Subscription,
@@ -1045,7 +1045,7 @@ fn alert_event(kind: NoticeKind) -> Option<TwitchAlertEvent> {
 }
 
 /// Mensaje de Twitch en el formato del chat combinado.
-fn to_message(m: ChatMessage) -> combined::Message {
+pub(super) fn to_message(m: ChatMessage) -> combined::Message {
     combined::Message {
         platform: Platform::Twitch,
         id: m.id,
@@ -1078,6 +1078,7 @@ fn to_message(m: ChatMessage) -> combined::Message {
             })
             .collect(),
         avatar: None,
+        channel: None,
     }
 }
 

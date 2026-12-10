@@ -1118,20 +1118,23 @@ impl Default for ChatOverlayStyle {
 /// Qué chats muestra una fuente «Chat».
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatPlatforms {
+    /// Todas (el nombre se conserva por las configuraciones guardadas).
     #[default]
     Both,
     Twitch,
     YouTube,
+    Kick,
 }
 
 impl ChatPlatforms {
-    pub const ALL: [ChatPlatforms; 3] = [ChatPlatforms::Both, ChatPlatforms::Twitch, ChatPlatforms::YouTube];
+    pub const ALL: [ChatPlatforms; 4] = [ChatPlatforms::Both, ChatPlatforms::Twitch, ChatPlatforms::YouTube, ChatPlatforms::Kick];
 
     pub fn label(self) -> &'static str {
         match self {
-            ChatPlatforms::Both => tr("Ambos", "Both"),
+            ChatPlatforms::Both => tr("Todas", "All"),
             ChatPlatforms::Twitch => "Twitch",
             ChatPlatforms::YouTube => "YouTube",
+            ChatPlatforms::Kick => "Kick",
         }
     }
 
@@ -1140,6 +1143,7 @@ impl ChatPlatforms {
             ChatPlatforms::Both => true,
             ChatPlatforms::Twitch => platform == Platform::Twitch,
             ChatPlatforms::YouTube => platform == Platform::YouTube,
+            ChatPlatforms::Kick => platform == Platform::Kick,
         }
     }
 }
@@ -1796,6 +1800,43 @@ pub struct ChatSettings {
     pub blocked_words: Vec<String>,
     /// Emotes de 7TV, BetterTTV y FrankerFaceZ en el chat de Twitch.
     pub third_party_emotes: bool,
+    /// Más chats que leer: Kick y otros canales de Twitch.
+    pub channels: Vec<ChatChannel>,
+}
+
+/// Un chat más que se lee (sin cuenta): un canal de Kick o de Twitch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatChannel {
+    pub id: u64,
+    /// `Kick` o `Twitch`.
+    pub platform: Platform,
+    /// Nombre del canal (en Kick también vale el id de su sala de chat).
+    pub name: String,
+    /// Desmarcado: se desconecta sin perderlo.
+    pub enabled: bool,
+    /// Sus suscripciones, regalos y hosts disparan las alertas automáticas
+    /// (para tu propio canal de Kick).
+    pub alerts: bool,
+}
+
+impl Default for ChatChannel {
+    fn default() -> Self {
+        Self { id: new_id(), platform: Platform::Kick, name: String::new(), enabled: true, alerts: false }
+    }
+}
+
+impl ChatChannel {
+    /// Plataformas cuyos chats se pueden leer así.
+    pub const PLATFORMS: [Platform; 2] = [Platform::Kick, Platform::Twitch];
+
+    /// El canal escrito por la persona: nombre, «@nombre» o la URL del canal.
+    pub fn new(platform: Platform, input: &str) -> Option<ChatChannel> {
+        let input = input.trim().trim_end_matches('/');
+        let name = input.rsplit('/').next().unwrap_or(input).trim_start_matches(['@', '#']).to_lowercase();
+        let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        valid.then(|| ChatChannel { platform, name, alerts: platform == Platform::Kick, ..ChatChannel::default() })
+    }
 }
 
 impl Default for ChatSettings {
@@ -1805,6 +1846,7 @@ impl Default for ChatSettings {
             hide_commands: true,
             blocked_words: Vec::new(),
             third_party_emotes: true,
+            channels: Vec::new(),
         }
     }
 }
@@ -2943,6 +2985,16 @@ mod countdown_tests {
         assert_eq!(shown(true, false), CountdownState::Running { ends_at_ms: 5_000 }, "reanuda");
         assert_eq!(shown(false, true), CountdownState::Stopped);
         assert_eq!(shown(false, false), paused);
+    }
+
+    #[core::prelude::v1::test]
+    fn chat_channels_accept_names_and_urls() {
+        let kick = ChatChannel::new(Platform::Kick, " https://kick.com/MiduDev/ ").unwrap();
+        assert_eq!((kick.name.as_str(), kick.alerts, kick.enabled), ("midudev", true, true));
+        let twitch = ChatChannel::new(Platform::Twitch, "#Otro_Canal").unwrap();
+        assert_eq!((twitch.name.as_str(), twitch.alerts), ("otro_canal", false));
+        assert!(ChatChannel::new(Platform::Kick, "  ").is_none());
+        assert!(ChatChannel::new(Platform::Kick, "no vale").is_none());
     }
 
     #[core::prelude::v1::test]

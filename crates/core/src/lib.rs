@@ -28,4 +28,7 @@ pub mod rtmp;
 pub mod snap;
 pub mod threads;
 pub mod twitch;
+pub mod watch;
+pub mod websocket;
+pub mod kick;
 pub mod youtube;

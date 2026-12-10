@@ -41,6 +41,9 @@ pub struct SettingsView {
     /// Filtros del chat: usuarios ocultos y palabras bloqueadas (separados por comas).
     chat_users: Entity<InputState>,
     chat_words: Entity<InputState>,
+    /// Canal nuevo que se va a añadir a «Más canales» y su plataforma.
+    new_channel: Entity<InputState>,
+    new_channel_platform: Platform,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
     _subs: Vec<Subscription>,
@@ -200,6 +203,14 @@ impl SettingsView {
         let chat_words = list_input(&config.chat.blocked_words, tr("palabra, otra frase…", "word, another phrase…"), |c, v| {
             c.blocked_words = v
         });
+        let new_channel = cx.new(|cx| InputState::new(window, cx).placeholder(tr("canal o URL", "channel or URL")));
+        subs.push(cx.subscribe_in(&new_channel, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.add_channel(window, cx);
+            }
+        }));
+        let channels = main.read(cx).channels.clone();
+        subs.push(cx.observe(&channels, |_, _, cx| cx.notify()));
         let record_dir = cx.new(|cx| InputState::new(window, cx).default_value(config.output.record_dir.clone()));
         subs.push(cx.subscribe(&record_dir, |this: &mut Self, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -244,6 +255,8 @@ impl SettingsView {
             youtube_client,
             chat_users,
             chat_words,
+            new_channel,
+            new_channel_platform: Platform::Kick,
             english: crate::i18n::is_english(),
             _subs: subs,
         };
@@ -331,6 +344,27 @@ impl SettingsView {
         for (input, value) in updates {
             input.update(cx, |s, cx| s.set_value(value, window, cx));
         }
+    }
+
+    /// Añade a «Más canales» el que se ha escrito.
+    fn add_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.new_channel.read(cx).value().to_string();
+        let platform = self.new_channel_platform;
+        let Some(channel) = crate::config::ChatChannel::new(platform, &text) else { return };
+        self.main.update(cx, |m, cx| {
+            if !m.config.chat.channels.iter().any(|c| c.platform == platform && c.name == channel.name) {
+                m.config.chat.channels.push(channel);
+                m.chat_settings_changed(cx);
+            }
+        });
+        self.new_channel.update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    fn edit_channels(&mut self, edit: impl FnOnce(&mut crate::config::ChatSettings), cx: &mut Context<Self>) {
+        self.main.update(cx, |m, cx| {
+            edit(&mut m.config.chat);
+            m.chat_settings_changed(cx);
+        });
     }
 
     fn add_vertical(&mut self, platform: Platform, window: &mut Window, cx: &mut Context<Self>) {
@@ -1347,6 +1381,7 @@ impl SettingsView {
     }
 
     fn chat_tab(&self, cx: &mut Context<Self>) -> Div {
+        let channels = self.channels_section(cx);
         let main = &self.main;
         let chat = main.read(cx).config.chat.clone();
         let theme = cx.theme();
@@ -1400,6 +1435,7 @@ impl SettingsView {
                 Input::new(&self.chat_words).small(),
                 cx,
             ))
+            .child(channels)
             .child(div().pt_3().pb_1().text_sm().font_semibold().child(tr("Emotes", "Emotes")))
             .child(field(
                 tr("7TV, BetterTTV y FrankerFaceZ", "7TV, BetterTTV and FrankerFaceZ"),
@@ -1410,6 +1446,105 @@ impl SettingsView {
                 switch("chat-third-party-emotes", chat.third_party_emotes, |c, on| c.third_party_emotes = on),
                 cx,
             ))
+    }
+
+    /// «Más canales»: Kick y otros canales de Twitch, sin cuenta.
+    fn channels_section(&self, cx: &mut Context<Self>) -> Div {
+        use crate::twitch::chat::ChatStatus;
+        let main = self.main.read(cx);
+        let list = main.config.chat.channels.clone();
+        let live = main.channels.clone();
+        let platform = self.new_channel_platform;
+        let rows: Vec<AnyElement> = list
+            .iter()
+            .enumerate()
+            .map(|(ix, channel)| {
+                let id = channel.id;
+                let (color, status) = match live.read(cx).status(id) {
+                    _ if !channel.enabled => (cx.theme().muted_foreground, tr("En pausa", "Paused").to_string()),
+                    Some(ChatStatus::Connected) => (palette::ok(), tr("Conectado", "Connected").to_string()),
+                    Some(ChatStatus::Disconnected(e)) => (palette::live(), e.clone()),
+                    _ => (palette::warn(), tr("Conectando…", "Connecting…").to_string()),
+                };
+                let view = cx.entity().downgrade();
+                let toggle = |field: fn(&mut crate::config::ChatChannel, bool)| {
+                    let view = view.clone();
+                    move |on: &bool, _: &mut Window, cx: &mut App| {
+                        let on = *on;
+                        view.update(cx, |this, cx| {
+                            this.edit_channels(|chat| {
+                                if let Some(c) = chat.channels.iter_mut().find(|c| c.id == id) {
+                                    field(c, on);
+                                }
+                            }, cx)
+                        })
+                        .ok();
+                    }
+                };
+                h_flex()
+                    .gap_2()
+                    .py_1()
+                    .child(super::platform_logo_sized(channel.platform, 14., cx.theme().muted_foreground))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(channel.name.clone()))
+                            .child(h_flex().gap_1().items_center().child(div().flex_none().size(px(6.)).rounded_full().bg(color)).child(
+                                div().text_xs().truncate().text_color(cx.theme().muted_foreground).child(status),
+                            )),
+                    )
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(tr("Alertas", "Alerts")))
+                    .child(Switch::new(("chat-channel-alerts", ix)).small().checked(channel.alerts).on_change(toggle(|c, on| c.alerts = on)))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(tr("Activo", "On")))
+                    .child(Switch::new(("chat-channel-on", ix)).small().checked(channel.enabled).on_change(toggle(|c, on| c.enabled = on)))
+                    .child(
+                        Button::new(("chat-channel-remove", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Delete)
+                            .tooltip(tr("Quitar este canal", "Remove this channel"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.edit_channels(|chat| chat.channels.retain(|c| c.id != id), cx)
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let platforms = crate::config::ChatChannel::PLATFORMS;
+        let theme = cx.theme();
+        v_flex()
+            .child(div().pt_3().pb_1().text_sm().font_semibold().child(tr("Más canales", "More channels")))
+            .child(div().pb_2().text_xs().text_color(theme.muted_foreground).child(tr(
+                "Chats que se leen sin cuenta y entran en el chat combinado con el nombre de su canal: tu canal de Kick u otros canales de Twitch (también de otra persona, p. ej. en una colaboración). Con «Alertas», sus suscripciones, regalos y hosts disparan las alertas automáticas y, en Kick, se cuentan sus espectadores.",
+                "Chats read without an account that join the combined chat with their channel name: your Kick channel or other Twitch channels (someone else's too, e.g. in a collab). With “Alerts”, their subscriptions, gifts and hosts trigger the automatic alerts and, on Kick, their viewers are counted.",
+            )))
+            .children(rows)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        gpui_kit::component::tab::TabBar::new("chat-channel-platform")
+                            .segmented()
+                            .small()
+                            .selected_index(platforms.iter().position(|p| *p == platform).unwrap_or(0))
+                            .children(platforms.map(|p| Tab::new().label(p.label())))
+                            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                                this.new_channel_platform = platforms[*ix];
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1().child(Input::new(&self.new_channel).small()))
+                    .child(
+                        Button::new("chat-channel-add")
+                            .outline()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(tr("Añadir", "Add"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_channel(window, cx))),
+                    ),
+            )
     }
 
     fn mouse_tab(&self, cx: &mut Context<Self>) -> Div {

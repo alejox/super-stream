@@ -582,6 +582,7 @@ fn to_message(m: yt_chat::Message) -> combined::Message {
             combined::SuperChat { amount, background, color }
         }),
         avatar: Some(m.avatar).filter(|url| !url.is_empty()),
+        channel: None,
     }
 }
 

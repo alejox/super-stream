@@ -203,6 +203,105 @@ pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender
     handle
 }
 
+/// Lee el chat de otro canal sin iniciar sesión (como la web sin cuenta). No
+/// envía nada; se reconecta solo.
+pub fn watch(channel: String, events: async_channel::Sender<ChatEvent>) -> crate::watch::Watch {
+    let (watch, stop) = crate::watch::Watch::new();
+    let channel = channel.trim().trim_start_matches('#').to_lowercase();
+    let report = events.clone();
+    let spawned = std::thread::Builder::new().name("twitch-watch".into()).spawn(move || {
+        let mut backoff = Duration::from_secs(1);
+        while !stop.load(Ordering::Relaxed) && !events.is_closed() {
+            let _ = events.send_blocking(ChatEvent::Status(ChatStatus::Connecting));
+            let started = Instant::now();
+            if let Err(e) = watch_session(&channel, &events, &stop) {
+                if stop.load(Ordering::Relaxed) || events.is_closed() {
+                    break;
+                }
+                log::warn!("Chat de Twitch #{channel}: {e:#}");
+                let _ = events.send_blocking(ChatEvent::Status(ChatStatus::Disconnected(format!("{e:#}"))));
+                if started.elapsed() > Duration::from_secs(60) {
+                    backoff = Duration::from_secs(1);
+                }
+                let until = Instant::now() + backoff;
+                while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(POLL);
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        let _ = report.try_send(ChatEvent::Status(ChatStatus::Disconnected(e.to_string())));
+    }
+    watch
+}
+
+fn watch_session(channel: &str, events: &async_channel::Sender<ChatEvent>, stop: &AtomicBool) -> Result<()> {
+    let mut stream = super::http::tls_connect(HOST, PORT, Duration::from_secs(10))?;
+    let mut n = [0u8; 4];
+    let _ = getrandom::fill(&mut n);
+    let nick = format!("justinfan{}", 10_000 + u32::from_le_bytes(n) % 89_999);
+    let login = format!("CAP REQ :twitch.tv/tags twitch.tv/commands\r\nNICK {nick}\r\nJOIN #{channel}\r\n");
+    stream.write_all(login.as_bytes())?;
+    stream.flush()?;
+    stream.sock.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let mut pending = Vec::<u8>::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut last_data = Instant::now();
+    let mut ping_sent: Option<Instant> = None;
+    loop {
+        if stop.load(Ordering::Relaxed) || events.is_closed() {
+            let _ = stream.write_all(b"QUIT\r\n");
+            return Ok(());
+        }
+        match ping_sent {
+            Some(at) if at.elapsed() >= PONG_WAIT => bail!("{}", tr("El chat dejó de responder", "The chat stopped responding")),
+            None if last_data.elapsed() >= PING_AFTER => {
+                stream.write_all(b"PING :superstream\r\n")?;
+                stream.flush()?;
+                ping_sent = Some(Instant::now());
+            }
+            _ => {}
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => bail!("{}", tr("El servidor de chat cerró la conexión", "The chat server closed the connection")),
+            Ok(n) => {
+                last_data = Instant::now();
+                ping_sent = None;
+                pending.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
+            Err(e) => return Err(anyhow!(e).context(tr("Conexión del chat perdida", "Chat connection lost"))),
+        }
+        let mut consumed = 0;
+        while let Some(rel) = pending[consumed..].windows(2).position(|w| w == b"\r\n") {
+            let line = String::from_utf8_lossy(&pending[consumed..consumed + rel]).into_owned();
+            consumed += rel + 2;
+            let Some(msg) = parse(&line) else { continue };
+            match msg.command.as_str() {
+                "PING" => {
+                    let pong = format!("PONG :{}\r\n", msg.trailing.as_deref().unwrap_or("tmi.twitch.tv"));
+                    stream.write_all(pong.as_bytes())?;
+                    stream.flush()?;
+                }
+                "RECONNECT" => return Ok(()),
+                // Sin cuenta no hay «yo» que pintar.
+                "GLOBALUSERSTATE" | "USERSTATE" => {}
+                _ => {
+                    if let Some(event) = to_event(&msg, &nick) {
+                        let _ = events.send_blocking(event);
+                    }
+                }
+            }
+        }
+        pending.drain(..consumed);
+        if pending.len() > 64 * 1024 {
+            bail!("{}", tr("Línea IRC demasiado larga", "IRC line too long"));
+        }
+    }
+}
+
 fn session(
     client: &Client,
     channel: &str,

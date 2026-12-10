@@ -92,6 +92,8 @@ pub struct Message {
     pub emotes: Vec<Emote>,
     /// URL de la foto del autor (la de Twitch se pide al mostrar el mensaje).
     pub avatar: Option<String>,
+    /// Canal leído aparte (Kick u otro de Twitch); `None` en los de tus cuentas.
+    pub channel: Option<String>,
 }
 
 impl Message {
@@ -279,7 +281,7 @@ impl Chat {
 
     /// Pasa los últimos mensajes a las fuentes «Chat» (que sólo trabajan si se ven).
     fn update_feeds(&self) {
-        let mut left = [(Platform::Twitch, FEED_LINES), (Platform::YouTube, FEED_LINES)];
+        let mut left = [(Platform::Twitch, FEED_LINES), (Platform::YouTube, FEED_LINES), (Platform::Kick, FEED_LINES)];
         let mut messages = Vec::new();
         for line in self.lines.iter().rev().filter(|line| !line.deleted) {
             let Line::Message(message) = &line.line else { continue };
@@ -364,10 +366,10 @@ impl Chat {
             self.clear_twitch_alerts();
         }
         let before = self.lines.len();
-        self.lines.retain(|line| !matches!(&line.line, Line::Message(m) if m.platform == platform));
+        self.lines.retain(|line| !matches!(&line.line, Line::Message(m) if m.platform == platform && m.channel.is_none()));
         if self.lines.len() != before {
-            self.alerts.retain(|(_, m)| m.platform != platform);
-            if self.on_stream_copy.as_ref().is_some_and(|m| m.platform == platform) {
+            self.alerts.retain(|(_, m)| m.platform != platform || m.channel.is_some());
+            if self.on_stream_copy.as_ref().is_some_and(|m| m.platform == platform && m.channel.is_none()) {
                 self.hide_on_stream(cx);
             }
             let count = self.lines.len();
@@ -806,6 +808,19 @@ pub fn chat_line(chat: &Chat, line: &ChatLine, twitch: &Twitch, handle: WeakEnti
             })
         })
         .child(div().flex_none().mt(px(scale)).child(super::platform_logo_sized(message.platform, 14. * scale, muted)))
+        // Los canales leídos aparte llevan su nombre, para no confundirlos con el tuyo.
+        .when_some(message.channel.as_ref(), |el, channel| {
+            el.child(
+                div()
+                    .flex_none()
+                    .px_1()
+                    .rounded(px(3.))
+                    .bg(muted.opacity(0.15))
+                    .text_size(small_text_size(scale))
+                    .text_color(muted)
+                    .child(channel.clone()),
+            )
+        })
         .children(message.badges.iter().enumerate().filter_map(|(n, badge)| {
             if matches!(badge, Badge::Twitch(_)) && !chat.twitch_badges {
                 return None;
@@ -967,6 +982,7 @@ mod tests {
             super_chat: None,
             emotes: Vec::new(),
             avatar: None,
+            channel: None,
         }
     }
 
