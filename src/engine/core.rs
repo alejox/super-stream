@@ -804,7 +804,7 @@ impl Engine {
             .captures
             .lock()
             .iter()
-            .filter(|(key, _)| matches!(key, CaptureKey::Camera(_)))
+            .filter(|(key, _)| matches!(key, CaptureKey::Camera { .. }))
             .map(|(key, entry)| (key.clone(), entry._session.clone()))
             .collect();
         for (key, session) in cameras {

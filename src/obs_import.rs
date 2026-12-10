@@ -7,7 +7,7 @@
 //! no se importa y queda explicado en las notas del informe.
 
 use crate::config::{
-    AUDIO_BITRATES, COUNTDOWN_MAX_SECS, Config, Countdown, CountdownFont, CountdownFormat, CountdownWeight,
+    AUDIO_BITRATES, COUNTDOWN_MAX_SECS, CameraMode, Config, Countdown, CountdownFont, CountdownFormat, CountdownWeight,
     Crop, Destination, EncoderKind, H264Profile, Platform, RateControl, Rect, Scene, Source,
     SourceKind,
 };
@@ -716,8 +716,15 @@ impl Importer<'_> {
                     .and_then(|r| serde_json::from_str::<Value>(r).ok())
                     .and_then(|r| Some((f32_of(&r["width"])?, f32_of(&r["height"])?)));
                 let native = preset.or(format).or(resolution).unwrap_or((1920.0, 1080.0));
+                // La resolución y los fps elegidos en OBS (preset o «Personalizado») se conservan.
+                let custom = s["use_preset"].as_bool() == Some(false);
+                let fps = custom.then(|| frames_per_second(&s["frame_rate"])).flatten();
+                let mode = CameraMode {
+                    resolution: if custom { resolution } else { preset }.map(|(w, h)| (w as u32, h as u32)),
+                    fps,
+                };
                 let opacity = self.opacity(source);
-                visual(SourceKind::Camera { device_id }, Some(native), (1.0, 1.0), opacity)
+                visual(SourceKind::Camera { device_id, mode }, Some(native), (1.0, 1.0), opacity)
             }
             "image_source" => {
                 let path = s["file"].as_str().unwrap_or("").to_string();
@@ -1219,6 +1226,14 @@ fn print_report(result: &Import) {
     }
 }
 
+/// Fps que OBS guarda como fracción (`{"numerator": 60000, "denominator": 1001}`).
+fn frames_per_second(value: &Value) -> Option<f64> {
+    let numerator = value["numerator"].as_f64()?;
+    let denominator = value["denominator"].as_f64().filter(|d| *d > 0.0)?;
+    let fps = numerator / denominator;
+    (1.0..=480.0).contains(&fps).then(|| (fps * 100.0).round() / 100.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1340,6 +1355,14 @@ mod tests {
     }
 
     #[test]
+    fn obs_fractional_frame_rates() {
+        assert_eq!(frames_per_second(&serde_json::json!({"numerator": 60000, "denominator": 1001})), Some(59.94));
+        assert_eq!(frames_per_second(&serde_json::json!({"numerator": 30, "denominator": 1})), Some(30.0));
+        assert_eq!(frames_per_second(&serde_json::json!({"numerator": 30, "denominator": 0})), None);
+        assert_eq!(frames_per_second(&serde_json::json!(null)), None);
+    }
+
+    #[test]
     fn imports_a_full_obs_setup() {
         let dir = fixture();
         let result = import(&dir, &Config::default(), &Fake).unwrap();
@@ -1389,7 +1412,8 @@ mod tests {
         );
         assert_eq!(screen.rect(), (0.0, 0.0, 1920.0, 1080.0));
         let cam = &pantalla.sources[2];
-        assert_eq!(cam.kind, SourceKind::Camera { device_id: "0xcam".into() });
+        let preset = CameraMode { resolution: Some((3840, 2160)), fps: None };
+        assert_eq!(cam.kind, SourceKind::Camera { device_id: "0xcam".into(), mode: preset }, "el preset de OBS se conserva");
         assert_eq!(cam.crop, Crop { left: 740.0, top: 0.0, right: 1472.0, bottom: 0.0 });
         assert_eq!(cam.rect(), (1461.0, 471.0, 459.0, 609.0));
 

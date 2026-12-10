@@ -826,6 +826,36 @@ impl Countdown {
     }
 }
 
+/// Resolución y fps que se piden a una cámara o capturadora, como «Resolución /
+/// Tipo de FPS: Personalizado» en OBS. Lo que no se fija lo decide la app: el
+/// formato más pequeño que llegue al alto del lienzo, a los fps del lienzo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraMode {
+    /// Ancho y alto exactos de uno de los formatos del dispositivo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<(u32, u32)>,
+    /// Fotogramas por segundo (p. ej. 60 o 59.94).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+}
+
+impl CameraMode {
+    pub fn is_auto(&self) -> bool {
+        self.resolution.is_none() && self.fps.is_none()
+    }
+
+    /// Fps sin decimales si son enteros («60»), con dos si no («59.94»).
+    pub fn fps_label(fps: f64) -> String {
+        if (fps - fps.round()).abs() < 0.005 { format!("{}", fps.round() as u32) } else { format!("{fps:.2}") }
+    }
+
+    /// Milésimas de fps: una clave exacta para comparar y agrupar.
+    pub fn millifps(fps: f64) -> u32 {
+        (fps * 1000.0).round().max(0.0) as u32
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SourceKind {
     Display {
@@ -837,7 +867,14 @@ pub enum SourceKind {
         uuid: Option<String>,
     },
     Window { window_id: u32, title: String },
-    Camera { device_id: String },
+    /// Cámara o capturadora (el «Dispositivo de captura de vídeo» de OBS).
+    Camera {
+        device_id: String,
+        /// Resolución y fps pedidos al dispositivo; por defecto, los que mejor
+        /// encajan con el lienzo.
+        #[serde(default, skip_serializing_if = "CameraMode::is_auto")]
+        mode: CameraMode,
+    },
     Image { path: String },
     /// Archivo de vídeo; su audio entra en la mezcla salvo que esté silenciado.
     Video {
@@ -2256,7 +2293,7 @@ mod tests {
 
     #[test]
     fn set_crop_without_native_size_only_stores_it() {
-        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new() }, (1920, 1080));
+        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new(), mode: CameraMode::default() }, (1920, 1080));
         let rect = source.rect();
         source.set_crop(Crop { left: 10.6, top: -3.0, ..Crop::default() }, None);
         assert_eq!(source.rect(), rect);
@@ -2334,7 +2371,7 @@ mod canvas_tests {
 
     #[test]
     fn layouts_are_per_canvas() {
-        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new() }, (1920, 1080));
+        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new(), mode: CameraMode::default() }, (1920, 1080));
         let main = source.layout(Canvas::Main);
         assert_eq!(source.layout(Canvas::Vertical), main, "sin posición vertical se usa la principal");
 
@@ -2363,7 +2400,7 @@ mod canvas_tests {
         assert_eq!((layout.x, layout.y, layout.w, layout.h), (540.0, 960.0, 540.0, 304.0));
 
         // Las fuentes nuevas llevan su posición por defecto en cada lienzo.
-        let camera = config.new_source("Cámara", SourceKind::Camera { device_id: String::new() });
+        let camera = config.new_source("Cámara", SourceKind::Camera { device_id: String::new(), mode: CameraMode::default() });
         assert_eq!(camera.rect(), Source::new("", camera.kind.clone(), (1920, 1080)).rect());
         let vertical = camera.layout(Canvas::Vertical);
         assert!(vertical.x + vertical.w <= 1080.0 && vertical.y + vertical.h <= 1920.0);
@@ -2410,6 +2447,19 @@ mod canvas_tests {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(config.transition, TransitionSettings::default());
         assert!(!config.vertical.enabled && config.output.dynamic_bitrate);
+    }
+
+    #[test]
+    fn camera_mode_is_optional_and_round_trips() {
+        let old: SourceKind = serde_json::from_str(r#"{"Camera":{"device_id":"cam"}}"#).unwrap();
+        assert_eq!(old, SourceKind::Camera { device_id: "cam".into(), mode: CameraMode::default() });
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"Camera":{"device_id":"cam"}}"#, "el modo automático no se guarda");
+        let custom = SourceKind::Camera { device_id: "cap".into(), mode: CameraMode { resolution: Some((1920, 1080)), fps: Some(59.94) } };
+        let json = serde_json::to_string(&custom).unwrap();
+        assert_eq!(serde_json::from_str::<SourceKind>(&json).unwrap(), custom);
+        assert_eq!(CameraMode::fps_label(59.94), "59.94");
+        assert_eq!(CameraMode::fps_label(60.0), "60");
+        assert_eq!(CameraMode::millifps(29.97), 29_970);
     }
 
     #[test]

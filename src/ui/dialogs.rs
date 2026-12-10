@@ -4,10 +4,10 @@ use super::main_view::{Devices, MainView};
 use super::{AppIcon, palette, parse_hex_color};
 use crate::config::{
     BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
-    CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SourceKind,
+    CameraMode, CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SourceKind,
     TwitchAlertStyle, now_ms,
 };
-use crate::engine::devices::{self, DeviceInfo, DisplayInfo};
+use crate::engine::devices::{self, DeviceInfo, DisplayInfo, VideoFormat};
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
@@ -272,7 +272,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                     title: c.name.clone(),
                     detail: tr("Dispositivo de vídeo", "Video device").into(),
                     name: c.name.clone(),
-                    kind: SourceKind::Camera { device_id: c.id.clone() },
+                    kind: SourceKind::Camera { device_id: c.id.clone(), mode: CameraMode::default() },
                 })
                 .collect(),
         ),
@@ -371,6 +371,9 @@ struct SourceEditor {
     _screens_task: Option<Task<()>>,
     cameras: Option<Rc<[DeviceInfo]>>,
     cameras_task: Option<Task<()>>,
+    /// Resoluciones y fps del dispositivo de la fuente: (uniqueID, formatos).
+    formats: Option<(String, Rc<[VideoFormat]>)>,
+    formats_task: Option<Task<()>>,
     chat: Option<ChatFields>,
     alerts: Option<AlertFields>,
     /// Repinta el editor mientras está abierto para que el tiempo restante avance.
@@ -704,6 +707,11 @@ impl SourceEditor {
             _screens_task: screens_task,
             cameras: None,
             cameras_task: matches!(source.kind, SourceKind::Camera { .. }).then(|| Self::load_cameras(cx)),
+            formats: None,
+            formats_task: match &source.kind {
+                SourceKind::Camera { device_id, .. } => Some(Self::load_formats(device_id.clone(), cx)),
+                _ => None,
+            },
             chat,
             alerts,
             _ticker: ticker,
@@ -1375,15 +1383,161 @@ impl SourceEditor {
     }
 
     fn set_camera(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut changed = false;
         self.main.update(cx, |m, cx| {
-            if let Some(SourceKind::Camera { device_id }) = m.source_mut(self.source_id).map(|s| &mut s.kind)
+            if let Some(SourceKind::Camera { device_id, mode }) = m.source_mut(self.source_id).map(|s| &mut s.kind)
                 && device_id != id
             {
                 id.clone_into(device_id);
+                // Otro dispositivo, otros formatos: vuelve a elegir según el lienzo.
+                *mode = CameraMode::default();
+                changed = true;
+                m.scene_changed(cx);
+            }
+        }).ok();
+        if changed {
+            self.formats = None;
+            self.formats_task = Some(Self::load_formats(id.to_owned(), cx));
+        }
+        cx.notify();
+    }
+
+    /// Lee en segundo plano las resoluciones y fps del dispositivo `id`.
+    fn load_formats(id: String, cx: &mut Context<Self>) -> Task<()> {
+        let device = id.clone();
+        let load = cx.background_spawn(async move { devices::camera_formats(&device) });
+        cx.spawn(async move |this, cx| {
+            let formats = load.await;
+            this.update(cx, |this, cx| {
+                this.formats = Some((id, formats.into()));
+                cx.notify();
+            }).ok();
+        })
+    }
+
+    fn set_camera_mode(&mut self, wanted: CameraMode, cx: &mut Context<Self>) {
+        self.main.update(cx, |m, cx| {
+            if let Some(SourceKind::Camera { mode, .. }) = m.source_mut(self.source_id).map(|s| &mut s.kind)
+                && *mode != wanted
+            {
+                *mode = wanted;
                 m.scene_changed(cx);
             }
         }).ok();
         cx.notify();
+    }
+
+    /// Resolución y fps de una cámara o capturadora, como en OBS: automáticos
+    /// (según el lienzo) o uno de los formatos que da el dispositivo.
+    fn camera_mode_rows(&self, device_id: &str, mode: CameraMode, cx: &Context<Self>) -> [Div; 2] {
+        let formats: Option<Rc<[VideoFormat]>> =
+            self.formats.as_ref().filter(|(id, _)| id == device_id).map(|(_, formats)| formats.clone());
+        let loading = formats.is_none();
+        let list = formats.clone().unwrap_or_else(|| Rc::from([]));
+        let editor = cx.entity().downgrade();
+        let size_label = |(w, h): (u32, u32)| format!("{w}×{h}");
+
+        // Resolución.
+        let auto_size = tr("Automática (según el lienzo)", "Automatic (from the canvas)");
+        let resolution_label = match mode.resolution {
+            _ if loading => tr("Leyendo formatos…", "Reading formats…").to_owned(),
+            None => auto_size.to_owned(),
+            Some(size) if list.iter().any(|f| (f.width, f.height) == size) => size_label(size),
+            Some(size) => trf!("{} (no disponible ahora)", "{} (not available now)", size_label(size)),
+        };
+        let resolution_picker = {
+            let (list, editor) = (list.clone(), editor.clone());
+            Button::new("camera-resolution")
+                .outline()
+                .small()
+                .label(resolution_label)
+                .dropdown_caret(true)
+                .disabled(loading)
+                .dropdown_menu(move |mut menu, _, _| {
+                    let pick = |size: Option<(u32, u32)>| {
+                        // Los fps elegidos se conservan si la resolución nueva los da.
+                        let fps = mode.fps.filter(|fps| match size {
+                            None => true,
+                            Some(size) => list.iter().any(|f| (f.width, f.height) == size && f.frame_rates.iter().any(|r| (r - fps).abs() < 0.01)),
+                        });
+                        CameraMode { resolution: size, fps }
+                    };
+                    let item = |label: String, checked: bool, wanted: CameraMode| {
+                        let editor = editor.clone();
+                        PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                            editor.update(cx, |this, cx| this.set_camera_mode(wanted, cx)).ok();
+                        })
+                    };
+                    menu = menu.item(item(auto_size.to_owned(), mode.resolution.is_none(), pick(None))).separator();
+                    for format in list.iter() {
+                        let size = (format.width, format.height);
+                        menu = menu.item(item(format!("{}×{}", size.0, size.1), mode.resolution == Some(size), pick(Some(size))));
+                    }
+                    menu
+                })
+        };
+
+        // Fps: los de la resolución elegida, o los de cualquier formato si es automática.
+        let mut rates: Vec<f64> = match mode.resolution {
+            Some(size) => list.iter().filter(|f| (f.width, f.height) == size).flat_map(|f| f.frame_rates.clone()).collect(),
+            None => list.iter().flat_map(|f| f.frame_rates.clone()).collect(),
+        };
+        rates.sort_by(|a, b| b.total_cmp(a));
+        rates.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+        let auto_fps = tr("Los del lienzo", "Canvas frame rate");
+        let fps_label = match mode.fps {
+            _ if loading => tr("Leyendo formatos…", "Reading formats…").to_owned(),
+            None => auto_fps.to_owned(),
+            Some(fps) if rates.iter().any(|r| (r - fps).abs() < 0.01) => format!("{} fps", CameraMode::fps_label(fps)),
+            Some(fps) => trf!("{} fps (no disponible ahora)", "{} fps (not available now)", CameraMode::fps_label(fps)),
+        };
+        let fps_picker = Button::new("camera-fps")
+            .outline()
+            .small()
+            .label(fps_label)
+            .dropdown_caret(true)
+            .disabled(loading)
+            .dropdown_menu(move |mut menu, _, _| {
+                let item = |label: String, checked: bool, fps: Option<f64>| {
+                    let editor = editor.clone();
+                    let wanted = CameraMode { resolution: mode.resolution, fps };
+                    PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                        editor.update(cx, |this, cx| this.set_camera_mode(wanted, cx)).ok();
+                    })
+                };
+                menu = menu.item(item(auto_fps.to_owned(), mode.fps.is_none(), None)).separator();
+                for rate in &rates {
+                    let checked = mode.fps.is_some_and(|fps| (fps - rate).abs() < 0.01);
+                    menu = menu.item(item(format!("{} fps", CameraMode::fps_label(*rate)), checked, Some(*rate)));
+                }
+                menu
+            });
+        let muted = cx.theme().muted_foreground;
+        [
+            row(
+                tr("Resolución", "Resolution"),
+                v_flex()
+                    .gap_1()
+                    .child(h_flex().debug_selector(|| "camera-resolution".into()).child(resolution_picker))
+                    .when(!loading && list.is_empty(), |el| {
+                        el.child(div().text_xs().text_color(muted).child(tr(
+                            "El dispositivo no está conectado: se aplicará al conectarlo.",
+                            "The device is not connected: it will apply once it is.",
+                        )))
+                    }),
+                cx,
+            ),
+            row(
+                "FPS",
+                v_flex().gap_1().child(h_flex().debug_selector(|| "camera-fps".into()).child(fps_picker)).child(
+                    div().text_xs().text_color(muted).child(tr(
+                        "Si el dispositivo no da lo elegido, se usa lo más parecido. Las capturadoras HDMI suelen dar 1920×1080 a 60 fps.",
+                        "If the device cannot do it, the closest mode is used. HDMI capture cards usually do 1920×1080 at 60 fps.",
+                    )),
+                ),
+                cx,
+            ),
+        ]
     }
 
     fn camera_row(&self, device_id: &str, cx: &Context<Self>) -> Div {
@@ -1423,6 +1577,8 @@ impl SourceEditor {
                     editor.update(cx, |this, cx| {
                         this.cameras = None;
                         this.cameras_task = Some(Self::load_cameras(cx));
+                        let device = this.formats.take().map(|(id, _)| id).unwrap_or_default();
+                        this.formats_task = Some(Self::load_formats(device, cx));
                         cx.notify();
                     }).ok();
                 }))
@@ -1821,7 +1977,10 @@ impl Render for SourceEditor {
         };
         let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
         let device_row = match kind {
-            Some(SourceKind::Camera { device_id }) => Some(self.camera_row(device_id, cx)),
+            Some(SourceKind::Camera { device_id, mode }) => {
+                let [resolution, fps] = self.camera_mode_rows(device_id, *mode, cx);
+                Some(v_flex().gap_3().child(self.camera_row(device_id, cx)).child(resolution).child(fps))
+            }
             Some(SourceKind::Display { display_id, show_cursor, uuid }) => {
                 Some(self.screen_row(*display_id, uuid.as_deref(), *show_cursor, cx))
             }

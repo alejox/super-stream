@@ -59,7 +59,7 @@ fn media_source_editors_render(cx: &mut TestAppContext) {
     let mut config = test_config();
     let sources = [
         SourceKind::Browser(BrowserSource { url: "about:blank".into(), ..BrowserSource::default() }),
-        SourceKind::Camera { device_id: "no-existe".into() },
+        SourceKind::Camera { device_id: "no-existe".into(), mode: Default::default() },
         SourceKind::Video { path: "/no/existe.mp4".into(), looping: true, muted: false },
     ].map(|kind| {
         let name = kind.type_label();
@@ -90,7 +90,7 @@ fn media_source_editors_render(cx: &mut TestAppContext) {
 #[cfg_attr(not(debug_assertions), ignore = "usa el selector del dispositivo")]
 fn camera_properties_can_replace_a_disconnected_capture_device(cx: &mut TestAppContext) {
     let mut config = test_config();
-    let mut source = config.new_source("Video Capture Device", SourceKind::Camera { device_id: "anterior".into() });
+    let mut source = config.new_source("Video Capture Device", SourceKind::Camera { device_id: "anterior".into(), mode: Default::default() });
     source.visible = false;
     let id = source.id;
     let mut expected = source.clone();
@@ -106,7 +106,7 @@ fn camera_properties_can_replace_a_disconnected_capture_device(cx: &mut TestAppC
     let picker = cx.debug_bounds("camera-picker").expect("selector en propiedades");
     cx.simulate_click(gpui_kit::point(picker.left() + gpui_kit::px(15.), picker.center().y), gpui_kit::Modifiers::none());
     cx.simulate_keystrokes("down enter");
-    expected.kind = SourceKind::Camera { device_id: String::new() };
+    expected.kind = SourceKind::Camera { device_id: String::new(), mode: Default::default() };
     main.read_with(&cx, |m, _| assert_eq!(m.source(id).unwrap(), expected));
     let cameras = crate::engine::devices::list_cameras();
     if !cameras.is_empty() {
@@ -115,7 +115,7 @@ fn camera_properties_can_replace_a_disconnected_capture_device(cx: &mut TestAppC
         cx.simulate_click(gpui_kit::point(picker.left() + gpui_kit::px(15.), picker.center().y), gpui_kit::Modifiers::none());
         cx.simulate_keystrokes("down down enter");
         let kind = main.read_with(&cx, |m, _| m.source(id).unwrap().kind);
-        assert!(matches!(&kind, SourceKind::Camera { device_id } if cameras.iter().any(|d| d.id == *device_id)));
+        assert!(matches!(&kind, SourceKind::Camera { device_id, .. } if cameras.iter().any(|d| d.id == *device_id)));
         expected.kind = kind;
     }
     main.update(&mut cx, |m, _| {
@@ -158,7 +158,7 @@ fn preflight_lists_what_to_fix() {
     assert!(preflight_problems(&config, true, &[])[0].contains("silenciado"));
     config.audio.mic_enabled = false;
 
-    let source = config.new_source("Cámara", SourceKind::Camera { device_id: String::new() });
+    let source = config.new_source("Cámara", SourceKind::Camera { device_id: String::new(), mode: Default::default() });
     let id = source.id;
     config.scenes[0].sources.push(source);
     let problems = preflight_problems(&config, true, &[(id, FrameHealth::Black)]);

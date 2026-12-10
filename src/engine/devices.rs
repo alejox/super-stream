@@ -12,8 +12,9 @@ use objc2_core_video::{kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8B
 use objc2_foundation::{NSNumber, NSString};
 use parking_lot::Mutex;
 use platform::capture::{
-    CaptureSession, Permission, SampleHandler, ScreenStream, Shareable, StreamOptions, StreamTarget,
+    CaptureSession, Permission, SampleHandler, ScreenStream, Shareable, StreamOptions, StreamTarget, VideoRequest,
 };
+pub use platform::capture::VideoFormat;
 use platform::cm::{AudioPcm, Pcm, SampleBufferExt, host_age_secs, seconds};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -394,6 +395,11 @@ pub fn list_cameras() -> Vec<DeviceInfo> {
     platform::capture::list_devices(true).into_iter().map(to_info).collect()
 }
 
+/// Resoluciones y fps de una cámara o capturadora (vacío: la predeterminada).
+pub fn camera_formats(device_id: &str) -> Vec<VideoFormat> {
+    platform::capture::video_formats(device_id)
+}
+
 pub fn list_microphones() -> Vec<DeviceInfo> {
     platform::capture::list_devices(false).into_iter().map(to_info).collect()
 }
@@ -699,10 +705,10 @@ pub struct AvCapture {
 
 impl AvCapture {
     /// `active`: si alguien usa los frames (ver `CAMERA_IDLE_STOP`).
-    /// `canvas`: alto y fps del lienzo (ver `platform::capture::CaptureSession::build`).
-    pub fn camera(device_id: &str, slot: Arc<FrameSlot>, canvas: (u32, u32), active: Arc<AtomicBool>) -> Self {
+    /// `request`: lienzo y modo pedido (ver `platform::capture::CaptureSession::build`).
+    pub fn camera(device_id: &str, slot: Arc<FrameSlot>, request: VideoRequest, active: Arc<AtomicBool>) -> Self {
         let device = Some(device_id.to_string()).filter(|s| !s.is_empty());
-        Self::start(true, Some(canvas), device, Some(slot), None, Some(active))
+        Self::start(true, Some(request), device, Some(slot), None, Some(active))
     }
 
     pub fn microphone(device_id: Option<&str>, input: Arc<AudioInput>) -> Self {
@@ -711,7 +717,7 @@ impl AvCapture {
 
     fn start(
         video: bool,
-        canvas: Option<(u32, u32)>,
+        canvas: Option<VideoRequest>,
         device_id: Option<String>,
         slot: Option<Arc<FrameSlot>>,
         audio: Option<Arc<AudioInput>>,

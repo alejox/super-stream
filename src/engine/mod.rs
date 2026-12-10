@@ -48,8 +48,14 @@ pub fn start_capture(
             let target = ScreenTarget::Window(*id);
             Arc::new(ScreenCapture::start(target, Some(slot), None, video, Some(consuming.clone())))
         }
-        CaptureKey::Camera(device) => {
-            Arc::new(AvCapture::camera(device, slot, (video.height.min(video.width), video.fps), consuming.clone()))
+        CaptureKey::Camera { device, resolution, millifps } => {
+            let request = platform::capture::VideoRequest {
+                canvas_height: video.height.min(video.width),
+                canvas_fps: video.fps,
+                size: *resolution,
+                fps: millifps.map(|m| f64::from(m) / 1000.0),
+            };
+            Arc::new(AvCapture::camera(device, slot, request, consuming.clone()))
         }
         CaptureKey::Video(path) => {
             Arc::new(media::VideoPlayer::start(path, slot, control.unwrap_or_default(), consuming.clone(), video.fps))

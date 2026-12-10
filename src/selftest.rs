@@ -65,7 +65,7 @@ pub fn run(args: &[String]) -> i32 {
         (bar.x, bar.y, bar.w, bar.h) = (120.0, 300.0, 420.0, 14.0);
         scene.sources.push(bar);
         let camera = value_of_arg(args, "--camera-id").unwrap_or_default();
-        scene.sources.push(Source::new("Cámara", SourceKind::Camera { device_id: camera }, canvas));
+        scene.sources.push(Source::new("Cámara", SourceKind::Camera { device_id: camera, mode: Default::default() }, canvas));
         let mut second = Scene::new("Pausa");
         second.sources.push(Source::new("Fondo", SourceKind::Color { rgb: 0x0F172A }, canvas));
         demo.scenes.push(second);
@@ -121,7 +121,7 @@ pub fn run(args: &[String]) -> i32 {
     let value_of = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     if args.iter().any(|a| a == "--camera") {
         let device_id = value_of("--camera-id").unwrap_or_default();
-        scene.sources.push(Source::new("Cámara", SourceKind::Camera { device_id }, canvas));
+        scene.sources.push(Source::new("Cámara", SourceKind::Camera { device_id, mode: Default::default() }, canvas));
     }
     if let Some(path) = value_of("--video") {
         // Vídeo en bucle en el cuadrante inferior derecho; su audio sustituye al tono de prueba.

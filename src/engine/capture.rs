@@ -40,7 +40,9 @@ impl DisplayRef {
 pub enum CaptureKey {
     Display { display: DisplayRef, cursor: bool },
     Window(u32),
-    Camera(String),
+    /// Cámara o capturadora, con la resolución y los fps (en milésimas) pedidos:
+    /// cambiar el modo abre otra sesión con el formato nuevo.
+    Camera { device: String, resolution: Option<(u32, u32)>, millifps: Option<u32> },
     /// Archivo de vídeo (las fuentes con la misma ruta comparten reproducción).
     Video(String),
     /// Página web: las fuentes con la misma URL, tamaño, fps y CSS comparten página.
@@ -54,7 +56,11 @@ impl CaptureKey {
                 Some(CaptureKey::Display { display: DisplayRef::of(*display_id, uuid.as_deref()), cursor: *show_cursor })
             }
             SourceKind::Window { window_id, .. } => Some(CaptureKey::Window(*window_id)),
-            SourceKind::Camera { device_id } => Some(CaptureKey::Camera(device_id.clone())),
+            SourceKind::Camera { device_id, mode } => Some(CaptureKey::Camera {
+                device: device_id.clone(),
+                resolution: mode.resolution,
+                millifps: mode.fps.map(crate::config::CameraMode::millifps),
+            }),
             SourceKind::Video { path, .. } => Some(CaptureKey::Video(path.clone())),
             SourceKind::Browser(browser) => Some(CaptureKey::Browser(browser.clone())),
             _ => None,
