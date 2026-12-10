@@ -196,7 +196,7 @@ fn decode(png: &[u8]) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)?.to_rgba8();
     let (w, h) = image.dimensions();
     let mut bgra = image.into_raw();
-    super::video::premultiply_to_bgra(&mut bgra);
+    crate::cards::premultiply_to_bgra(&mut bgra);
     Ok((w, h, bgra))
 }
 

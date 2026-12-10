@@ -5,9 +5,10 @@
 
 mod audio;
 mod browser;
+mod cards;
 mod video;
 
-use crate::config::{AudioSettings, Destination, OutputSettings, Scene, VideoSettings};
+use crate::config::{AudioSettings, ChatHighlight, ChatMessage, Destination, OutputSettings, Scene, TwitchAlert, VideoSettings};
 use crossbeam_channel::{Sender, unbounded};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -28,6 +29,14 @@ pub enum Command {
     StopStream,
     StartRecord(String),
     StopRecord,
+    /// Los últimos mensajes del chat, para las fuentes «Chat».
+    ChatMessages(Arc<Vec<ChatMessage>>),
+    /// El mensaje que se muestra en las fuentes «Chat individual» (o ninguno).
+    Highlight(Option<Arc<ChatHighlight>>),
+    /// La alerta que se muestra en las fuentes «Alertas de Twitch» (o ninguna).
+    Alert(Option<Arc<TwitchAlert>>),
+    /// Espectadores del directo, sumando las plataformas (cuentas atrás «Espectadores»).
+    Viewers(u64),
     Quit,
 }
 

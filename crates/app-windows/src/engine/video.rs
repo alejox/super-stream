@@ -23,10 +23,13 @@ use superstream_core::h264;
 use superstream_core::output::{BroadcastOptions, Broadcaster, KeyframeNeed, KeyframeRequester, OutputWorkers};
 use superstream_core::recorder::Recorder;
 
+/// Una textura y dónde se pinta.
+pub(super) type DrawLayer = (Texture, Layer);
+
 /// Por qué una fuente no se pinta todavía en Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceSupport {
-    /// Texto, cuenta atrás, chat, vídeo, alertas: pendientes de este motor.
+    /// Vídeo: pendiente de este motor.
     NotYet,
     /// La pantalla, ventana o cámara no está (desconectada, cerrada).
     Missing,
@@ -112,6 +115,8 @@ enum Live {
     Capture { _capture: Capture, latest: Arc<Latest> },
     Camera { _camera: CameraCapture, latest: Arc<Latest> },
     Browser { _browser: super::browser::BrowserCapture, latest: Arc<Latest> },
+    /// Texto, cuenta atrás, chat y alertas: tarjetas que pinta la CPU.
+    Card(Box<super::cards::CardSource>),
     Still(Texture),
     Unsupported(SourceSupport),
 }
@@ -121,7 +126,7 @@ impl Live {
         match self {
             Live::Capture { latest, .. } | Live::Camera { latest, .. } | Live::Browser { latest, .. } => latest.texture(),
             Live::Still(t) => Some(t.clone()),
-            Live::Unsupported(_) => None,
+            Live::Card(_) | Live::Unsupported(_) => None,
         }
     }
 
@@ -155,6 +160,7 @@ struct Engine {
     output: OutputSettings,
     scene: Scene,
     live: HashMap<u64, (SourceKind, Live)>,
+    overlay: super::cards::Overlay,
     encoding: Option<Encoding>,
     frames: u32,
     frames_at: Instant,
@@ -217,6 +223,7 @@ pub fn run(rx: Receiver<Command>, shared: Arc<Shared>, scene: Scene, video: Vide
         output,
         scene,
         live: HashMap::new(),
+        overlay: super::cards::Overlay::default(),
         encoding: None,
         frames: 0,
         frames_at: now,
@@ -281,6 +288,10 @@ impl Engine {
             Command::StopStream => self.stop_stream(),
             Command::StartRecord(dir) => self.start_record(&dir),
             Command::StopRecord => self.stop_record(),
+            Command::ChatMessages(messages) => self.overlay.messages = messages,
+            Command::Highlight(highlight) => self.overlay.highlight = highlight,
+            Command::Alert(alert) => self.overlay.alert = alert,
+            Command::Viewers(viewers) => self.overlay.viewers = viewers,
             Command::Quit => return false,
         }
         true
@@ -421,7 +432,16 @@ impl Engine {
     /// Crea las fuentes nuevas de la escena y suelta las que ya no están.
     fn rebuild_sources(&mut self) {
         let wanted: HashMap<u64, SourceKind> = self.scene.sources.iter().map(|s| (s.id, s.kind.clone())).collect();
-        self.live.retain(|id, (kind, live)| wanted.get(id) == Some(kind) && !live.closed());
+        self.live.retain(|id, (kind, live)| {
+            let Some(new) = wanted.get(id) else { return false };
+            // El texto, la cuenta atrás y el chat se ponen al día solos: así no
+            // parpadean al editarlos ni al arrancar la cuenta.
+            if matches!(live, Live::Card(_)) && super::cards::CardSource::keeps(kind, new) {
+                *kind = new.clone();
+                return true;
+            }
+            new == kind && !live.closed()
+        });
         for source in &self.scene.sources {
             if self.live.contains_key(&source.id) {
                 continue;
@@ -473,7 +493,7 @@ impl Engine {
                 let bgra = [(*rgb & 0xFF) as u8, (*rgb >> 8 & 0xFF) as u8, (*rgb >> 16 & 0xFF) as u8, 255];
                 self.device.texture_from_bgra(1, 1, &bgra, 4).map(Live::Still)
             }
-            _ => Ok(Live::Unsupported(SourceSupport::NotYet)),
+            kind => Ok(super::cards::CardSource::new(kind).map_or(Live::Unsupported(SourceSupport::NotYet), |card| Live::Card(Box::new(card)))),
         };
         result.unwrap_or_else(|e| {
             log::warn!("Fuente «{}»: {e:#}", source.name);
@@ -494,16 +514,26 @@ impl Engine {
         if self.live.values().any(|(_, l)| l.closed()) {
             self.rebuild_sources();
         }
-        let mut layers = Vec::with_capacity(self.scene.sources.len());
-        let mut textures = Vec::with_capacity(self.scene.sources.len());
+        let live = self.shared.sink.lock().as_ref().is_some_and(|s| s.active());
+        let card_frame = super::cards::Frame {
+            device: &self.device,
+            overlay: &self.overlay,
+            now: Instant::now(),
+            now_ms: crate::config::now_ms(),
+            canvas: (self.video.width as f32, self.video.height as f32),
+            live,
+        };
+        let mut layers: Vec<DrawLayer> = Vec::with_capacity(self.scene.sources.len());
         for source in self.scene.sources.iter().filter(|s| s.visible) {
-            let Some((_, live)) = self.live.get(&source.id) else { continue };
-            if let Some(texture) = live.texture() {
-                textures.push(texture);
-                layers.push(layer_for(source, textures.last().unwrap()));
+            let Some((_, live)) = self.live.get_mut(&source.id) else { continue };
+            if let Live::Card(card) = live {
+                layers.extend(card.layers(source, &card_frame));
+            } else if let Some(texture) = live.texture() {
+                let layer = layer_for(source, &texture);
+                layers.push((texture, layer));
             }
         }
-        let refs: Vec<(&Texture, Layer)> = textures.iter().zip(layers).collect();
+        let refs: Vec<(&Texture, Layer)> = layers.iter().map(|(t, l)| (t, *l)).collect();
         if let Err(e) = self.compositor.compose(&self.canvas, [0.0, 0.0, 0.0, 1.0], &refs) {
             log::warn!("Compositor: {e:#}");
         }
@@ -704,17 +734,6 @@ fn load_image(device: &Device, path: &str) -> Result<Texture> {
     let image = image::open(path).with_context(|| trf!("No se pudo abrir {path}", "Could not open {path}"))?.to_rgba8();
     let (w, h) = image.dimensions();
     let mut bgra = image.into_raw();
-    premultiply_to_bgra(&mut bgra);
+    crate::cards::premultiply_to_bgra(&mut bgra);
     device.texture_from_bgra(w, h, &bgra, w as usize * 4)
-}
-
-/// RGBA sin premultiplicar → BGRA premultiplicado, en el sitio.
-pub(super) fn premultiply_to_bgra(rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
-        let a = px[3] as u32;
-        let (r, g, b) = ((px[0] as u32 * a / 255) as u8, (px[1] as u32 * a / 255) as u8, (px[2] as u32 * a / 255) as u8);
-        px[0] = b;
-        px[1] = g;
-        px[2] = r;
-    }
 }

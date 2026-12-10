@@ -26,6 +26,7 @@ use std::time::Duration;
 use superstream_core::output::DestState;
 
 mod accounts;
+mod sources;
 
 const TOP_HEIGHT: f32 = 40.;
 const STATUS_HEIGHT: f32 = 28.;
@@ -66,6 +67,8 @@ pub struct Shell {
     chat: Entity<Chat>,
     /// La ventana del bot abierta y su aviso de cambios.
     bot_editor: Option<Subscription>,
+    /// Qué cuentas atrás se veían: las que pasan a verse arrancan solas.
+    countdowns_shown: std::collections::HashMap<u64, bool>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -98,6 +101,11 @@ impl Shell {
                     this.config.chat.third_party_emotes = *on;
                     this.save();
                 }
+                // Lo que muestran las fuentes del directo: va al motor sin más.
+                ChatNotice::Feed(messages) => this.engine.send(Command::ChatMessages(messages.clone())),
+                ChatNotice::Highlight(highlight) => this.engine.send(Command::Highlight(highlight.clone())),
+                ChatNotice::Alert(alert) => this.engine.send(Command::Alert(alert.clone())),
+                ChatNotice::Viewers(viewers) => this.engine.send(Command::Viewers(*viewers)),
             }
             cx.notify();
         }));
@@ -111,7 +119,9 @@ impl Shell {
             }
         })
         .detach();
+        let countdowns_shown = sources::countdowns_shown(&config);
         let mut this = Self {
+            countdowns_shown,
             config,
             engine,
             stats: Stats::default(),
@@ -127,6 +137,8 @@ impl Shell {
             bot_editor: None,
             _subscriptions: subscriptions,
         };
+        let styles = this.alert_styles();
+        this.chat.update(cx, |chat, _| chat.set_alert_styles(styles));
         this.resume_accounts(cx);
         this
     }
@@ -166,8 +178,11 @@ impl Shell {
     }
 
     fn scene_changed(&mut self, cx: &mut Context<Self>) {
+        self.countdowns_on_shown();
         // La capa global (creada en macOS) se ve encima de la escena.
         self.engine.send(Command::Scene(self.config.program_scene()));
+        let styles = self.alert_styles();
+        self.chat.update(cx, |chat, _| chat.set_alert_styles(styles));
         self.save();
         cx.notify();
     }
@@ -674,6 +689,13 @@ impl Shell {
                         },
                     ));
                 }
+                menu = menu.separator();
+                for (label, icon_name, kind) in sources::menu() {
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(label).icon(icon(icon_name).mr_1()).on_click(move |_, window, cx| {
+                        weak.update(cx, |this, cx| this.edit_card(None, kind(), window, cx)).ok();
+                    }));
+                }
                 menu.separator()
                     .item(item(tr("Imagen…", "Image…").to_string(), "image", weak.clone(), |this, cx| this.pick_image(cx)))
                     .item({
@@ -701,6 +723,11 @@ impl Shell {
                 let id = source.id;
                 let on = selected == Some(id);
                 let support = unsupported.iter().find(|(sid, _)| *sid == id).map(|(_, s)| *s);
+                // Cuenta atrás: ¿en marcha? (para su botón de empezar y pausar).
+                let timer = match &source.kind {
+                    SourceKind::Countdown(c) if c.is_timer() => Some(c.is_running(crate::config::now_ms())),
+                    _ => None,
+                };
                 let kind_label = kind_label(&source.kind);
                 h_flex()
                     .id(("source", ix))
@@ -737,14 +764,42 @@ impl Shell {
                         };
                         el.child(div().text_xs().text_color(color).child(text))
                     })
-                    .when(matches!(source.kind, SourceKind::Browser(_)), |el| {
+                    .when_some(timer, |el, running| {
+                        el.child(
+                            Button::new(("source-timer", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(icon(if running { "pause" } else { "play" }))
+                                .tooltip(if running { tr("Pausar", "Pause") } else { tr("Empezar", "Start") })
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle_countdown(id, cx))),
+                        )
+                        .child(
+                            Button::new(("source-timer-reset", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(icon("rotate-ccw"))
+                                .tooltip(tr("Reiniciar", "Reset"))
+                                .on_click(cx.listener(move |this, _, _, cx| this.reset_countdown(id, cx))),
+                        )
+                    })
+                    .when(matches!(source.kind, SourceKind::Browser(_)) || sources::editable(&source.kind), |el| {
+                        let browser = matches!(source.kind, SourceKind::Browser(_));
                         el.child(
                             Button::new(("source-edit", ix))
                                 .ghost()
                                 .xsmall()
                                 .icon(icon("pencil"))
                                 .tooltip(tr("Editar", "Edit"))
-                                .on_click(cx.listener(move |this, _, window, cx| this.edit_browser(Some(id), window, cx))),
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if browser {
+                                        this.edit_browser(Some(id), window, cx);
+                                    } else {
+                                        let kind = this.config.active_scene().sources.iter().find(|s| s.id == id).map(|s| s.kind.clone());
+                                        if let Some(kind) = kind {
+                                            this.edit_card(Some(id), kind, window, cx);
+                                        }
+                                    }
+                                })),
                         )
                     })
                     .child(

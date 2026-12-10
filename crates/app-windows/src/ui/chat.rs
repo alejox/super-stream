@@ -8,6 +8,10 @@
 //! Los emotes (de Twitch, 7TV, BetterTTV, FrankerFaceZ y los emojis de
 //! YouTube) se descargan la primera vez que aparecen y se pintan como imagen.
 //! Los comandos de Twitch («/ban», «/timeout»…) van por su API.
+//!
+//! Además alimenta las fuentes del directo (ver `overlay`): los últimos
+//! mensajes, el mensaje que se muestra en pantalla, las alertas de Twitch y
+//! los espectadores.
 
 use super::{icon, palette};
 use crate::config::{BotSettings, Platform, StreamEvent, StreamEventInfo};
@@ -16,7 +20,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::collections::{HashMap, VecDeque};
@@ -30,6 +34,10 @@ use superstream_core::twitch::commands::{self, Command};
 use superstream_core::twitch::third_party;
 use superstream_core::youtube::api as yt;
 use superstream_core::youtube::chat::{self as yt_chat, Alert};
+
+mod overlay;
+use overlay::AlertQueue;
+pub use overlay::alert_event;
 
 /// Mensajes que se conservan (los más antiguos se descartan).
 const MAX_LINES: usize = 500;
@@ -49,6 +57,14 @@ pub enum ChatNotice {
     OpenBot,
     /// Se han activado o quitado los emotes de 7TV, BTTV y FFZ.
     ThirdPartyEmotes(bool),
+    /// Los últimos mensajes, para las fuentes «Chat».
+    Feed(Arc<Vec<crate::config::ChatMessage>>),
+    /// El mensaje que se muestra en el directo (o ninguno).
+    Highlight(Option<Arc<crate::config::ChatHighlight>>),
+    /// La alerta de Twitch que se muestra (o ninguna).
+    Alert(Option<Arc<crate::config::TwitchAlert>>),
+    /// Espectadores, sumando las plataformas.
+    Viewers(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +90,7 @@ impl Role {
     }
 }
 
+#[derive(Clone)]
 struct Message {
     id: String,
     /// Login en Twitch, id de canal en YouTube: para borrar sus mensajes.
@@ -86,19 +103,31 @@ struct Message {
     roles: Vec<Role>,
     /// Cabecera de suscripción, raid, anuncio… y su color.
     label: Option<(String, u32)>,
-    /// Super Chat: importe ya formateado.
-    paid: Option<String>,
+    /// Super Chat: importe y colores.
+    paid: Option<Paid>,
+    /// URL de la foto del autor (YouTube la trae; la de Twitch se pide aparte).
+    avatar: Option<String>,
     /// Emotes con imagen: qué parte de `text` sustituyen (en bytes, en orden) y su URL.
     emotes: Vec<(Range<usize>, String)>,
 }
 
-/// Imagen de un emote.
+/// Super Chat: importe ya formateado y los colores de YouTube para su nivel.
+#[derive(Clone)]
+struct Paid {
+    amount: String,
+    background: u32,
+    color: u32,
+}
+
+/// Imagen de un emote, y su archivo para las fuentes del directo.
 enum Picture {
     Loading,
-    Ready(Arc<Image>),
+    Ready(Arc<Image>, Arc<[u8]>),
     Failed,
 }
 
+// Casi todas las líneas son mensajes: meterlos en una caja no ahorraría nada.
+#[allow(clippy::large_enum_variant)]
 enum Body {
     Message(Message),
     Notice(String),
@@ -106,6 +135,8 @@ enum Body {
 }
 
 struct Line {
+    /// Única y creciente: las fuentes «Chat» saben así qué mensajes son nuevos.
+    key: u64,
     platform: Platform,
     time: SharedString,
     body: Body,
@@ -155,6 +186,17 @@ pub struct Chat {
     /// Los de 7TV, BTTV y FFZ del canal (nombre → URL).
     extra_emotes: Arc<HashMap<String, String>>,
     third_party: bool,
+    next_key: u64,
+    /// El mensaje que se ve en el directo y una copia (aunque salga del panel).
+    on_stream: Option<u64>,
+    on_stream_copy: Option<(Platform, Message)>,
+    /// Fotos de los autores (por `Message::author`) y las que se están pidiendo.
+    avatars: HashMap<String, Arc<[u8]>>,
+    avatars_loading: std::collections::HashSet<String>,
+    alerts: AlertQueue,
+    /// Las fuentes «Alertas de Twitch» de la escena: deciden qué se muestra y cuánto.
+    alert_styles: Vec<crate::config::TwitchAlertStyle>,
+    twitch_viewers: Option<u64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -197,6 +239,14 @@ impl Chat {
             twitch_emotes: Arc::default(),
             extra_emotes: Arc::default(),
             third_party,
+            next_key: 0,
+            on_stream: None,
+            on_stream_copy: None,
+            avatars: HashMap::new(),
+            avatars_loading: Default::default(),
+            alerts: AlertQueue::default(),
+            alert_styles: Vec::new(),
+            twitch_viewers: None,
             _subscriptions: vec![subscription],
         }
     }
@@ -222,6 +272,7 @@ impl Chat {
             me: None,
         });
         self.watch_follows(session, cx);
+        self.watch_viewers(session, cx);
         self.load_emotes(session, cx);
         cx.spawn(async move |this, cx| {
             while let Ok(first) = rx.recv().await {
@@ -271,6 +322,8 @@ impl Chat {
             Platform::Twitch => {
                 self.twitch_session += 1;
                 self.twitch = None;
+                self.twitch_viewers = None;
+                self.clear_alerts(cx);
             }
             Platform::YouTube => {
                 self.youtube_session += 1;
@@ -278,6 +331,7 @@ impl Chat {
             }
             _ => {}
         }
+        self.send_viewers(cx);
         cx.notify();
     }
 
@@ -334,15 +388,17 @@ impl Chat {
             this.update(cx, |this, cx| {
                 let picture = file.and_then(|file| {
                     let format = image_format(&file).ok_or_else(|| anyhow::anyhow!("formato desconocido"))?;
-                    Ok(Picture::Ready(Arc::new(Image::from_bytes(format, file))))
+                    let bytes: Arc<[u8]> = file.as_slice().into();
+                    Ok(Picture::Ready(Arc::new(Image::from_bytes(format, file)), bytes))
                 });
                 let picture = picture.unwrap_or_else(|e| {
                     log::warn!("Emote del chat: {e:#}");
                     Picture::Failed
                 });
-                this.pictures.insert(url, picture);
+                this.pictures.insert(url.clone(), picture);
                 // El emote ocupa otro ancho que su texto.
                 this.scroller.update(cx, |s, cx| s.remeasure(cx));
+                this.picture_arrived(&url, cx);
                 cx.notify();
             })
             .ok();
@@ -415,6 +471,7 @@ impl Chat {
         let mut lines = Vec::new();
         let mut changed = false;
         let (mut heard, mut stream_events) = (Vec::new(), Vec::new());
+        let mut alerts = Vec::new();
         for event in events {
             match event {
                 ChatEvent::Status(status) => {
@@ -441,7 +498,12 @@ impl Chat {
                         .map(|(range, id)| (range.clone(), twitch_emote_url(id)))
                         .collect();
                     let emotes = self.twitch_emotes_in(&message.text, native);
-                    lines.push(Body::Message(Message { emotes, ..from_twitch(message) }))
+                    let alert = message.notice.as_ref().and_then(|(kind, _)| alert_event(*kind));
+                    let message = Message { emotes, ..from_twitch(message) };
+                    if let Some(event) = alert {
+                        alerts.push((event, message.clone()));
+                    }
+                    lines.push(Body::Message(message))
                 }
                 ChatEvent::Notice(text) => lines.push(Body::Notice(text)),
                 ChatEvent::Clear(Some(login)) => changed |= self.delete(Platform::Twitch, |m| m.author == login),
@@ -466,8 +528,10 @@ impl Chat {
         }
         if changed {
             self.scroller.update(cx, |s, cx| s.remeasure(cx));
+            self.deleted(cx);
         }
         self.push(Platform::Twitch, lines, cx);
+        self.queue_alerts(alerts, cx);
         self.bot_heard(Platform::Twitch, heard, stream_events, cx);
         cx.notify();
         self.twitch.is_some()
@@ -522,6 +586,7 @@ impl Chat {
                         roles: Vec::new(),
                         label: Some((notice, alert_color(alert))),
                         paid: None,
+                        avatar: None,
                         emotes: Vec::new(),
                     }))
                 }
@@ -531,6 +596,7 @@ impl Chat {
                     if let Some(youtube) = self.youtube.as_mut() {
                         youtube.viewers = viewers;
                     }
+                    self.send_viewers(cx);
                 }
                 yt_chat::Event::Expired => {
                     self.youtube = None;
@@ -543,6 +609,7 @@ impl Chat {
         }
         if changed {
             self.scroller.update(cx, |s, cx| s.remeasure(cx));
+            self.deleted(cx);
         }
         self.push(Platform::YouTube, lines, cx);
         self.bot_heard(Platform::YouTube, heard, stream_events, cx);
@@ -582,7 +649,10 @@ impl Chat {
         }
         let time: SharedString = chrono::Local::now().format("%H:%M").to_string().into();
         let added = bodies.len();
-        self.lines.extend(bodies.into_iter().map(|body| Line { platform, time: time.clone(), body, deleted: false }));
+        for body in bodies {
+            self.next_key += 1;
+            self.lines.push_back(Line { key: self.next_key, platform, time: time.clone(), body, deleted: false });
+        }
         let prev_len = self.lines.len() - added;
         let overflow = self.lines.len().saturating_sub(MAX_LINES);
         self.lines.drain(..overflow);
@@ -596,11 +666,13 @@ impl Chat {
                 s.append(net_added, cx);
             }
         });
+        self.update_feeds(cx);
     }
 
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.lines.clear();
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
+        self.update_feeds(cx);
         cx.notify();
     }
 
@@ -739,6 +811,7 @@ impl Chat {
                 roles: twitch_roles(&badges),
                 label: None,
                 paid: None,
+                avatar: None,
             })
         } else {
             Body::Error(tr("Twitch: no se pudo enviar el mensaje", "Twitch: couldn't send the message").into())
@@ -1000,7 +1073,10 @@ impl Render for Chat {
                 let Some(chat) = weak.upgrade() else { return div().into_any_element() };
                 let chat = chat.read(cx);
                 match chat.lines.get(ix) {
-                    Some(line) => chat_line(line, chat.times, &chat.pictures, cx),
+                    Some(line) => {
+                        let on_stream = chat.on_stream == Some(line.key);
+                        chat_line(line, chat.times, &chat.pictures, on_stream, weak.clone(), cx)
+                    }
                     None => div().into_any_element(),
                 }
             })
@@ -1014,7 +1090,7 @@ impl Render for Chat {
     }
 }
 
-fn chat_line(line: &Line, times: bool, pictures: &HashMap<String, Picture>, cx: &App) -> AnyElement {
+fn chat_line(line: &Line, times: bool, pictures: &HashMap<String, Picture>, on_stream: bool, chat: WeakEntity<Chat>, cx: &App) -> AnyElement {
     let muted = cx.theme().muted_foreground;
     let message = match &line.body {
         Body::Notice(text) => return notice(text, muted, palette::accent().opacity(0.1)),
@@ -1024,7 +1100,22 @@ fn chat_line(line: &Line, times: bool, pictures: &HashMap<String, Picture>, cx: 
     let label = message.label.as_ref().filter(|_| !line.deleted);
     let paid = message.paid.as_ref().filter(|_| !line.deleted);
     let tint: Option<Hsla> = label.map(|(_, color)| rgb(*color).into()).or(paid.map(|_| rgb(0xFFCA28).into()));
+    let tint = if on_stream { Some(palette::accent()) } else { tint };
+    // Los mensajes con autor se pueden mostrar en el directo.
+    let showable = !line.deleted && !message.name.is_empty();
+    let key = line.key;
+    let show = Button::new(("on-stream", key as usize))
+        .ghost()
+        .xsmall()
+        .icon(icon("monitor-up"))
+        .selected(on_stream)
+        .tooltip(if on_stream { tr("Quitar del directo", "Remove from stream") } else { tr("Mostrar en el directo", "Show on stream") })
+        .on_click(move |_, _, cx| {
+            chat.update(cx, |chat, cx| chat.toggle_on_stream(key, cx)).ok();
+        });
     h_flex()
+        .id(("line", key as usize))
+        .group("chat-line")
         .items_start()
         .gap_1()
         .px_1()
@@ -1039,7 +1130,7 @@ fn chat_line(line: &Line, times: bool, pictures: &HashMap<String, Picture>, cx: 
             div()
                 .flex_1()
                 .min_w_0()
-                .when_some(paid, |el, amount| el.child(div().font_bold().text_color(rgb(0xFFCA28)).child(amount.clone())))
+                .when_some(paid, |el, paid| el.child(div().font_bold().text_color(rgb(0xFFCA28)).child(paid.amount.clone())))
                 .when_some(label, |el, (text, color)| el.child(div().text_xs().font_semibold().text_color(rgb(*color)).child(text.clone())))
                 .when(!message.name.is_empty(), |el| {
                     el.child(
@@ -1064,6 +1155,9 @@ fn chat_line(line: &Line, times: bool, pictures: &HashMap<String, Picture>, cx: 
                     )
                 }),
         )
+        .when(showable, |el| {
+            el.child(div().flex_none().when(!on_stream, |el| el.invisible().group_hover("chat-line", |s| s.visible())).child(show))
+        })
         .into_any_element()
 }
 
@@ -1093,7 +1187,7 @@ fn rich_paragraph(message: &Message, pictures: &HashMap<String, Picture>) -> Any
         let Some(code) = text.get(range.clone()).filter(|_| range.start >= at) else { continue };
         pieces.extend(text[at..range.start].split_whitespace().map(|w| word(w).into_any_element()));
         pieces.push(match pictures.get(url) {
-            Some(Picture::Ready(image)) => {
+            Some(Picture::Ready(image, _)) => {
                 img(image.clone()).flex_none().size(px(EMOTE)).mr(px(SPACE)).object_fit(ObjectFit::Contain).into_any_element()
             }
             Some(Picture::Loading) => div().flex_none().size(px(EMOTE)).mr(px(SPACE)).into_any_element(),
@@ -1192,6 +1286,7 @@ fn from_twitch(message: tw_chat::ChatMessage) -> Message {
         action: message.action,
         label,
         paid: None,
+        avatar: None,
         emotes: Vec::new(),
     }
 }
@@ -1266,7 +1361,20 @@ fn from_youtube(message: yt_chat::Message) -> Message {
         action: false,
         roles,
         label: None,
-        paid: message.amount,
+        paid: message.amount.map(|amount| {
+            // Los colores de YouTube para cada nivel, con el del texto que se lee encima.
+            let (background, color) = match message.tier {
+                0 | 1 => (0x1565C0, 0xFFFFFF),
+                2 => (0x00E5FF, 0x101116),
+                3 => (0x1DE9B6, 0x101116),
+                4 => (0xFFCA28, 0x101116),
+                5 => (0xE65100, 0xFFFFFF),
+                6 => (0xC2185B, 0xFFFFFF),
+                _ => (0xD00000, 0xFFFFFF),
+            };
+            Paid { amount, background, color }
+        }),
+        avatar: Some(message.avatar).filter(|url| !url.is_empty()),
         emotes,
     }
 }

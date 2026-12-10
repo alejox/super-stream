@@ -15,6 +15,8 @@
 extern crate superstream_core;
 
 #[cfg(windows)]
+mod cards;
+#[cfg(windows)]
 mod engine;
 #[cfg(windows)]
 mod logging;

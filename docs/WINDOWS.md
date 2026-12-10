@@ -13,7 +13,7 @@ sistema. Este documento explica cómo está hecha, qué funciona ya y qué falta
 | Empaquetado FLV / Enhanced RTMP | `crates/core/src/flv.rs`, `rtmp.rs` | ✓ | ✓ |
 | Reparto a N destinos con reconexión | `crates/core/src/output.rs` | ✓ | ✓ |
 | Grabación MP4 a prueba de cierres | `crates/core/src/recorder.rs` | ✓ | ✓ |
-| Twitch (chat, EventSub, Enhanced Broadcasting) y YouTube | `crates/core/src/twitch`, `youtube` | ✓ | ✓ (inicio de sesión con un clic, chat y bot; alertas, después) |
+| Twitch (chat, EventSub, Enhanced Broadcasting) y YouTube | `crates/core/src/twitch`, `youtube` | ✓ | ✓ (inicio de sesión con un clic, chat, bot y alertas) |
 | Idioma (español / inglés) | `crates/core/src/i18n.rs` | ✓ | ✓ |
 | Interfaz (GPUI) y tema «Super Stream» | `src/ui` (Mac) y `crates/app-windows/src/ui` | ✓ | ✓ |
 | Marketplace de overlays | `web/marketplace/catalog.json` | ✓ | ✓ (la web; los packs se añaden con «Navegador…») |
@@ -64,6 +64,19 @@ al grabador del núcleo, exactamente igual que en Mac.
   marketplace. Usa el runtime de Microsoft Edge WebView2, que ya viene con
   Windows 10 y 11 (si falta, el registro dice dónde descargarlo). La página se
   vuelve a abrir sola si se cuelga o se cierra su proceso.
+- Texto, cuenta atrás, reloj y espectadores (Twitch + YouTube), con su
+  formato, color y caja de fondo. Las cuentas atrás se empiezan, paran y
+  reinician desde su fila en Fuentes y pueden arrancar solas al mostrarse.
+- Chat en pantalla («Chat…»): los últimos mensajes de Twitch y YouTube con sus
+  estilos, logos y emotes; sin mensajes se ven unos de ejemplo sólo en el
+  preview.
+- Mensaje del chat en pantalla: en el chat, el botón de la pantalla que sale al
+  pasar el ratón por un mensaje lo muestra en el directo (y lo vuelve a quitar).
+- Alertas de Twitch: suscripciones, renovaciones y regalos, en cola y con
+  «Probar» (la prueba no se ve mientras emites o grabas). Como Windows usa un
+  solo codificador, salen en todos los destinos, no sólo en Twitch.
+- Los textos se dibujan con DirectWrite (Segoe UI, Cascadia Mono, Georgia),
+  fuera del hilo del compositor.
 - Mezclador: micrófono y sonido del sistema con volumen, silencio y vúmetro.
 - Destinos RTMP/RTMPS (Twitch, YouTube, Kick, TikTok, Instagram, X o un servidor
   propio); emisión a varios a la vez con reconexión.
@@ -91,11 +104,11 @@ al grabador del núcleo, exactamente igual que en Mac.
 
 ## Qué falta (en orden previsto)
 
-1. **Texto, cuenta atrás, chat y alertas de Twitch**: hoy se muestran como «Pronto en Windows».
-2. **Vídeos como fuente** (Media Foundation Source Reader, igual que las cámaras).
-3. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
-4. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.
-5. Instalador (MSIX o Inno Setup) y firma.
+1. **Vídeos como fuente** (Media Foundation Source Reader, igual que las cámaras):
+   hoy se muestran como «Pronto en Windows».
+2. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
+3. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.
+4. Instalador (MSIX o Inno Setup) y firma.
 
 ## Compilar y probar
 
@@ -131,7 +144,7 @@ cargo check -p superstream-windows --target x86_64-pc-windows-msvc
 ```
 crates/core/              núcleo portable (config, flv, rtmp, output, recorder, h264, twitch, youtube, i18n)
 crates/platform/          macOS: toda la FFI (Metal, VideoToolbox, ScreenCaptureKit…)
-crates/platform-windows/  Windows: toda la FFI (D3D11, WGC, Media Foundation, WASAPI)
+crates/platform-windows/  Windows: toda la FFI (D3D11, WGC, Media Foundation, WASAPI, Direct2D/DirectWrite, WebView2)
 crates/app-windows/       app de Windows (motor + interfaz GPUI)
 src/                      app de macOS (motor + interfaz GPUI)
 ```

@@ -24,7 +24,10 @@ macro_rules! embedded_icons {
 }
 
 const ICONS: &[(&str, &[u8])] =
-    embedded_icons!["monitor", "window", "camera", "image", "radio", "record", "layers", "volume", "volume-off", "mic-off", "sparkles", "pencil", "send"];
+    embedded_icons![
+        "monitor", "window", "camera", "image", "radio", "record", "layers", "volume", "volume-off", "mic-off", "sparkles", "pencil", "send",
+        "monitor-up", "type", "timer", "messages-square", "message-square", "gift", "play", "pause", "rotate-ccw", "users"
+    ];
 
 const PLATFORM_LOGOS: &[(&str, &[u8])] = &[
     ("superstream/platforms/twitch.svg", include_bytes!("../../../../resources/platforms/twitch.svg")),
