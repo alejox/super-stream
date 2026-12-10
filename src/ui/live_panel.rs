@@ -81,6 +81,9 @@ pub struct LivePanel {
     tab: usize,
     target: SendTarget,
     message: Entity<InputState>,
+    /// Buscar en el chat: abierto y lo escrito.
+    finding: bool,
+    find: Entity<InputState>,
     title: Entity<InputState>,
     category: Entity<InputState>,
     tags: Entity<InputState>,
@@ -115,6 +118,7 @@ impl LivePanel {
     ) -> Self {
         let [message_hint, title_hint, category_hint, tags_hint] = placeholders();
         let message = cx.new(|cx| InputState::new(window, cx).placeholder(message_hint));
+        let find = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Buscar texto, emote o nombre", "Search text, emote or name")));
         let title = cx.new(|cx| InputState::new(window, cx).placeholder(title_hint));
         let category = cx.new(|cx| InputState::new(window, cx).placeholder(category_hint));
         let tags = cx.new(|cx| InputState::new(window, cx).placeholder(tags_hint));
@@ -133,6 +137,11 @@ impl LivePanel {
                     cx.notify();
                 }
                 _ => {}
+            }),
+            cx.subscribe(&find, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
             }),
             cx.subscribe_in(&category, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -153,6 +162,8 @@ impl LivePanel {
             tab: 0,
             target: SendTarget::All,
             message,
+            finding: false,
+            find,
             title,
             category,
             tags,
@@ -410,6 +421,51 @@ impl LivePanel {
         .with_jump_button_label(tr("Ir a lo último", "Jump to latest"))
         .with_row_style(StyleRefinement::default().px_2().pb(px(2.)))
         .size_full();
+        let query = if self.finding { crate::config::fold(self.find.read(cx).value().trim()) } else { String::new() };
+        let found: Option<Vec<AnyElement>> = (!query.is_empty()).then(|| {
+            let twitch = self.twitch.read(cx);
+            let lines: Vec<_> = c.lines().iter().filter(|l| chat::Chat::matches(l, &query)).collect();
+            let skip = lines.len().saturating_sub(200);
+            lines.into_iter().skip(skip).map(|line| div().px_2().pb(px(2.)).child(chat::chat_line(c, line, twitch, self.chat.downgrade(), cx)).into_any_element()).collect()
+        });
+        let found_count = found.as_ref().map(Vec::len);
+        let search_row = self.finding.then(|| {
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(super::twitch::lucide("search").xsmall().text_color(theme.muted_foreground))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                            this.finding = false;
+                            cx.notify();
+                        }))
+                        .child(Input::new(&self.find).small().appearance(false)),
+                )
+                .when_some(found_count, |el, n| {
+                    el.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(match n {
+                        0 => tr("Ninguno", "None").to_string(),
+                        1 => tr("1 coincide", "1 match").to_string(),
+                        n => trf!("{n} coinciden", "{n} matches"),
+                    }))
+                })
+                .child(
+                    Button::new("chat-find-close")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.finding = false;
+                            cx.notify();
+                        })),
+                )
+        });
         let send = Button::new("chat-send")
             .primary()
             .icon(AppIcon::Send.icon())
@@ -419,6 +475,7 @@ impl LivePanel {
         v_flex()
             .flex_1()
             .min_h_0()
+            .children(search_row)
             .children(statuses.into_iter().map(|(platform, text, color)| {
                 h_flex()
                     .flex_none()
@@ -438,7 +495,10 @@ impl LivePanel {
                     // Si el panel es muy bajo, el aviso de chat vacío no se sale por debajo.
                     .overflow_hidden()
                     .debug_selector(|| "chat-messages".into())
-                    .child(scroller)
+                    .map(|el| match found {
+                        Some(found) => el.child(v_flex().id("chat-found").size_full().py_1().overflow_y_scrollbar().children(found)),
+                        None => el.child(scroller),
+                    })
                     .when(empty, |el| {
                         el.child(
                             // Sin `top_0`/`left_0` el bloque absoluto queda en su posición
@@ -529,6 +589,73 @@ impl LivePanel {
                     .child(send)
                     .when_some(self.command_popup(cx), |el, popup| el.child(popup)),
             )
+    }
+
+    fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finding = !self.finding;
+        self.tab = 0;
+        if self.finding {
+            self.find.update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Ventana flotante del chat: abrirla o cerrarla, clics que la atraviesan y transparencia.
+    fn float_menu(&self, floating: bool, click_through: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let main = self.main.downgrade();
+        let transparency = self.main.read(cx).config.ui.float_chat_transparency;
+        Button::new("chat-float")
+            .ghost()
+            .xsmall()
+            .icon(super::twitch::lucide("picture-in-picture-2"))
+            .when(floating, |b| b.text_color(palette::accent()))
+            .tooltip(tr("Ventana flotante (para jugar con un solo monitor)", "Floating window (to play on a single monitor)"))
+            .dropdown_menu(move |menu, _, _| {
+                let item = |label: &'static str, f: fn(&Entity<MainView>, &mut App)| {
+                    let main = main.clone();
+                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        if let Some(main) = main.upgrade() {
+                            f(&main, cx);
+                        }
+                    })
+                };
+                let toggle = if floating {
+                    item(tr("Cerrar la ventana flotante", "Close the floating window"), super::float_chat::close)
+                } else {
+                    item(tr("Abrir la ventana flotante", "Open the floating window"), super::float_chat::open)
+                };
+                let mut menu = menu
+                    .item(toggle)
+                    .separator()
+                    .item(
+                        item(tr("Los clics atraviesan la ventana", "Clicks pass through the window"), |main, cx| {
+                            main.update(cx, |m, cx| {
+                                m.config.ui.float_chat_click_through = !m.config.ui.float_chat_click_through;
+                                m.settings_changed(cx);
+                            });
+                            super::float_chat::refresh(main, cx);
+                        })
+                        .checked(click_through),
+                    )
+                    .separator();
+                for (label, value) in [("100 %", 0.0f32), ("85 %", 0.15), ("70 %", 0.3), ("50 %", 0.5)] {
+                    let main = main.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(trf!("Opacidad {label}", "Opacity {label}")).checked((transparency - value).abs() < 0.01).on_click(
+                            move |_, _, cx| {
+                                if let Some(main) = main.upgrade() {
+                                    main.update(cx, |m, cx| {
+                                        m.config.ui.float_chat_transparency = value;
+                                        m.settings_changed(cx);
+                                    });
+                                    super::float_chat::refresh(&main, cx);
+                                }
+                            },
+                        ),
+                    );
+                }
+                menu
+            })
     }
 
     /// Selector de destino del mensaje, sólo con Twitch y YouTube conectados a la vez.
@@ -877,9 +1004,16 @@ impl Render for LivePanel {
         let dot = |ok: bool, expired: bool| if expired { palette::warn() } else if ok { palette::ok() } else { theme.muted_foreground };
         let t = self.twitch.read(cx);
         let twitch_dot = dot(t.chat_status == ChatStatus::Connected, t.expired);
-        let (kick_on, speaking) = {
-            let chat = &self.main.read(cx).config.chat;
-            (chat.channels.iter().any(|c| c.enabled && c.platform == Platform::Kick), chat.speech.enabled)
+        let (kick_on, speaking, times, floating, click_through) = {
+            let m = self.main.read(cx);
+            let chat = &m.config.chat;
+            (
+                chat.channels.iter().any(|c| c.enabled && c.platform == Platform::Kick),
+                chat.speech.enabled,
+                m.config.ui.chat_times,
+                m.float_chat.is_some(),
+                m.config.ui.float_chat_click_through,
+            )
         };
         let y = self.youtube.read(cx);
         let youtube_dot = dot(y.is_live(), y.expired);
@@ -901,6 +1035,29 @@ impl Render for LivePanel {
             .when(twitch_on, |el| el.child(platform(Platform::Twitch, twitch_dot)))
             .when(youtube_on, |el| el.child(platform(Platform::YouTube, youtube_dot)))
             .when(kick_on, |el| el.child(platform(Platform::Kick, theme.muted_foreground)))
+            .child(
+                Button::new("chat-find")
+                    .ghost()
+                    .xsmall()
+                    .icon(super::twitch::lucide("search"))
+                    .tooltip(tr("Buscar en el chat", "Search the chat"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_find(window, cx))),
+            )
+            .child(
+                Button::new("chat-times")
+                    .ghost()
+                    .xsmall()
+                    .icon(super::twitch::lucide("clock"))
+                    .when(times, |b| b.text_color(palette::accent()))
+                    .tooltip(if times { tr("Ocultar la hora de cada mensaje", "Hide each message's time") } else { tr("Mostrar la hora de cada mensaje", "Show each message's time") })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.main.update(cx, |m, cx| {
+                            m.config.ui.chat_times = !m.config.ui.chat_times;
+                            m.chat_look_changed(cx);
+                        })
+                    })),
+            )
+            .child(self.float_menu(floating, click_through, cx))
             .when(speaking, |el| {
                 el.child(
                     Button::new("chat-speech-skip")

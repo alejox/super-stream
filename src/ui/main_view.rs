@@ -181,6 +181,8 @@ pub struct MainView {
     pub youtube: Entity<YouTube>,
     /// Kick y otros canales de Twitch (Ajustes → Chat).
     pub channels: Entity<super::channels::Channels>,
+    /// Ventana flotante del chat, si está abierta.
+    pub float_chat: Option<AnyWindowHandle>,
     /// Mensaje del chat que se muestra ahora en el directo.
     pub chat_highlight: Option<crate::config::ChatHighlight>,
     /// Lienzo que se edita en el preview (ver `editing_canvas`).
@@ -341,6 +343,7 @@ impl MainView {
             twitch,
             youtube,
             channels,
+            float_chat: None,
             chat_highlight: None,
             editing: Canvas::Main,
             viewers: Viewers::default(),
@@ -730,6 +733,14 @@ impl MainView {
         self.engine.set_speech_enabled(settings.speech.enabled, &self.config.audio);
         cx.notify();
         self.settings_changed(cx);
+    }
+
+    /// Dónde ha quedado la ventana flotante del chat (se guarda con lo demás, sin repintar).
+    pub fn remember_float_chat(&mut self, bounds: [f32; 4]) {
+        if self.config.ui.float_chat_bounds != Some(bounds) {
+            self.config.ui.float_chat_bounds = Some(bounds);
+            self.dirty = true;
+        }
     }
 
     /// «Ocultar usuario» desde el chat (que ya ha quitado sus mensajes).

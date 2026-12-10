@@ -2201,6 +2201,14 @@ pub struct UiSettings {
     pub chat_zoom: i32,
     /// Insignias de Twitch (suscriptor, moderador…) junto a cada mensaje del chat.
     pub twitch_badges: bool,
+    /// Hora de llegada junto a cada mensaje del chat.
+    pub chat_times: bool,
+    /// Ventana flotante del chat: el ratón la atraviesa (para jugar debajo).
+    pub float_chat_click_through: bool,
+    /// Ventana flotante del chat: cuánto deja ver lo de detrás (0 = nada).
+    pub float_chat_transparency: f32,
+    /// Ventana flotante del chat: dónde quedó (x, y, ancho, alto en puntos).
+    pub float_chat_bounds: Option<[f32; 4]>,
     /// Lienzos ocultos en el preview cuando hay lienzo vertical (siempre se ve alguno).
     pub hidden_canvases: Vec<Canvas>,
     /// Idioma de la interfaz.

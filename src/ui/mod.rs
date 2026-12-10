@@ -3,6 +3,7 @@
 mod about;
 mod clipboard;
 mod dialogs;
+mod float_chat;
 mod gpu;
 mod history;
 mod main_view;

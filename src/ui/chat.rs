@@ -124,6 +124,8 @@ pub enum Line {
 pub struct ChatLine {
     /// Identificador estable de la línea (para marcar la que está en el directo).
     pub key: u64,
+    /// Hora de llegada («21:07»).
+    pub time: SharedString,
     pub line: Line,
     pub deleted: bool,
 }
@@ -148,6 +150,7 @@ pub struct Chat {
     /// Ver `UiSettings::chat_zoom` y `UiSettings::twitch_badges`.
     zoom: i32,
     twitch_badges: bool,
+    times: bool,
     /// Alertas para las fuentes «Alertas de Twitch».
     twitch_alerts: twitch_alerts::AlertQueue,
     /// Filtros (ver `Config::chat`).
@@ -172,6 +175,7 @@ impl Chat {
             alerts: Vec::new(),
             zoom: ui.chat_zoom,
             twitch_badges: ui.twitch_badges,
+            times: ui.chat_times,
             twitch_alerts: Default::default(),
             settings: config.chat.clone(),
             twitch_extra_emotes: Default::default(),
@@ -191,12 +195,28 @@ impl Chat {
     pub fn set_look(&mut self, ui: &crate::config::UiSettings, cx: &mut Context<Self>) {
         self.zoom = ui.chat_zoom;
         self.twitch_badges = ui.twitch_badges;
+        self.times = ui.chat_times;
         self.scroller.update(cx, |s, cx| s.remeasure(cx));
         cx.notify();
     }
 
+    /// Si el mensaje coincide con lo buscado (sin mayúsculas ni tildes): nombre,
+    /// texto o canal. `query` ya va con `config::fold`.
+    pub fn matches(line: &ChatLine, query: &str) -> bool {
+        match &line.line {
+            Line::Message(m) => {
+                let fold = crate::config::fold;
+                fold(&m.name).contains(query)
+                    || fold(&m.text).contains(query)
+                    || m.channel.as_deref().is_some_and(|c| fold(c).contains(query))
+                    || m.label.as_ref().is_some_and(|l| fold(&l.text).contains(query))
+            }
+            Line::Notice(text) | Line::Error(text) => crate::config::fold(text).contains(query),
+        }
+    }
+
     /// Por cuánto se multiplican los tamaños del chat.
-    fn scale(&self) -> f32 {
+    pub(super) fn scale(&self) -> f32 {
         1. + self.zoom as f32 * 0.1
     }
 
@@ -257,7 +277,8 @@ impl Chat {
                 })
                 .detach();
             }
-            self.lines.push_back(ChatLine { key, line, deleted: false });
+            let time = chrono::Local::now().format("%H:%M").to_string().into();
+            self.lines.push_back(ChatLine { key, time, line, deleted: false });
             added += 1;
         }
         if added == 0 {
@@ -763,7 +784,7 @@ fn rich_text(chat: &Chat, name: Option<Div>, pieces: Vec<(Piece<'_>, bool)>, act
 }
 
 /// Nombre del autor y texto de un mensaje.
-fn message_text(chat: &Chat, message: &Message, deleted: bool, muted: Hsla) -> AnyElement {
+pub(super) fn message_text(chat: &Chat, message: &Message, deleted: bool, muted: Hsla) -> AnyElement {
     // Sobre el fondo de un Super Chat todo va de su color.
     let paid: Option<Hsla> = message.super_chat.as_ref().filter(|_| !deleted).map(|paid| rgb(paid.color).into());
     let color = paid.unwrap_or_else(|| name_color(message));
@@ -832,6 +853,16 @@ pub fn chat_line(chat: &Chat, line: &ChatLine, twitch: &Twitch, handle: WeakEnti
                 (None, Some(color)) => color.opacity(0.22),
                 (None, None) => palette::row_hover(),
             })
+        })
+        .when(chat.times, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .text_size(small_text_size(scale))
+                    .text_color(muted)
+                    .font_features(super::tabular_figures())
+                    .child(line.time.clone()),
+            )
         })
         .child(div().flex_none().mt(px(scale)).child(super::platform_logo_sized(message.platform, 14. * scale, muted)))
         // Los canales leídos aparte llevan su nombre, para no confundirlos con el tuyo.
@@ -1010,6 +1041,18 @@ mod tests {
             avatar: None,
             channel: None,
         }
+    }
+
+    #[test]
+    fn search_ignores_case_and_accents() {
+        let line = |message: Message| ChatLine { key: 1, time: "21:07".into(), line: Line::Message(message), deleted: false };
+        let ana = line(Message { text: "¡Qué CANCIÓN!".into(), channel: Some("otro_canal".into()), ..message(Vec::new(), None) });
+        for query in ["cancion", "ana", "otro", "que c"] {
+            assert!(Chat::matches(&ana, query), "{query}");
+        }
+        assert!(!Chat::matches(&ana, "pepe"));
+        let notice = ChatLine { key: 2, time: "21:08".into(), line: Line::Notice("Modo lento".into()), deleted: false };
+        assert!(Chat::matches(&notice, "lento"));
     }
 
     #[test]
