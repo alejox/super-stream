@@ -1130,6 +1130,7 @@ mod tests {
                 badges: Vec::new(),
                 emotes: Vec::new(),
                 notice: Some((kind, text.into())),
+                amount: 1,
             };
             twitch.update(cx, |t, cx| t.on_chat_event(ChatEvent::Message(message), cx));
         };

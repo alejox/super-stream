@@ -136,6 +136,8 @@ struct Drag {
 /// Estado de la aplicación y toda la lógica de edición. No es una vista.
 /// Lo que se ve una fuente disparada que no es un vídeo ni un sonido.
 pub const TRIGGER_SECS: f32 = 6.0;
+/// Eventos del directo en espera como mucho: con un aluvión, los últimos se pierden.
+const MAX_QUEUED_EVENTS: usize = 30;
 
 pub struct MainView {
     pub config: Config,
@@ -205,6 +207,13 @@ pub struct MainView {
     /// Fuentes disparadas («Disparar»): se ven aunque estén ocultas hasta el
     /// instante indicado o, sin él, hasta que acabe su vídeo o sonido.
     triggered: HashMap<u64, Option<std::time::Instant>>,
+    /// Evento que disparó cada fuente: rellena `{usuario}`, `{cantidad}`… en sus textos.
+    trigger_events: HashMap<u64, crate::config::StreamEventInfo>,
+    /// Fuentes del evento a la vista; los que llegan mientras tanto esperan en `event_queue`.
+    event_shown: Vec<u64>,
+    event_queue: std::collections::VecDeque<(crate::config::EventAction, crate::config::StreamEventInfo)>,
+    /// Capturas que se reinician (desde el principio) al mandar la escena al motor.
+    restart_pending: Vec<SourceKind>,
     /// Hay una tarea que vigila cuándo acaban los disparos.
     trigger_watch: bool,
     /// Escena en pantalla y la anterior, para «volver a la escena de antes».
@@ -322,7 +331,11 @@ impl MainView {
             running_countdowns: Vec::new(),
             mouse_hook: None,
             mouse_learning: false,
-            editing_overlay: false,            triggered: HashMap::new(),            trigger_watch: false,            scene_now: active_scene,
+            editing_overlay: false,            triggered: HashMap::new(),
+            trigger_events: HashMap::new(),
+            event_shown: Vec::new(),
+            event_queue: Default::default(),
+            restart_pending: Vec::new(),            trigger_watch: false,            scene_now: active_scene,
             scene_before: None,
             _subs: subs,
         };
@@ -973,7 +986,14 @@ impl MainView {
 
     /// Manda al motor la escena activa con la capa global encima, con las
     /// fuentes disparadas a la vista (y los vídeos disparados, sin bucle).
-    fn push_program(&self) {
+    fn push_program(&mut self) {
+        self.send_program();
+        for kind in std::mem::take(&mut self.restart_pending) {
+            self.engine.restart_capture(&kind);
+        }
+    }
+
+    fn send_program(&self) {
         let overlay = self.config.overlay();
         // Lo disparado con audio se oye también en el monitoreo (auriculares).
         let monitored = self
@@ -991,6 +1011,9 @@ impl MainView {
         let fire = |scene: &Scene| {
             let mut scene = scene.clone();
             for source in scene.sources.iter_mut().filter(|s| self.triggered.contains_key(&s.id)) {
+                if let (Some(info), SourceKind::Text { text, .. }) = (self.trigger_events.get(&source.id), &mut source.kind) {
+                    *text = info.fill(text);
+                }
                 source.visible = true;
                 if let Some(vertical) = &mut source.vertical {
                     vertical.visible = true;
@@ -1023,20 +1046,101 @@ impl MainView {
     /// sonido se oculta solo al acabar; lo demás, pasados unos segundos (los de
     /// la fuente o, si no los tiene, `TRIGGER_SECS`). Otra vez, mientras se ve, la reinicia.
     pub fn trigger_source(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(source) = self.program_sources().find(|s| s.id == id).cloned() else { return };
+        self.trigger_events.remove(&id);
+        if self.fire_source(id, TRIGGER_SECS) {
+            self.push_program();
+            self.watch_triggers(cx);
+            cx.notify();
+        }
+    }
+
+    /// Marca la fuente como disparada (sin avisar aún al motor). Devuelve si existe.
+    fn fire_source(&mut self, id: u64, secs: f32) -> bool {
+        let Some(source) = self.program_sources().find(|s| s.id == id).cloned() else { return false };
         let canvas_visible = source.visible || source.vertical.as_ref().is_some_and(|v| v.visible);
         let restart = canvas_visible || self.triggered.contains_key(&id);
         let until = match source.kind {
             SourceKind::Video { .. } => None,
-            _ => Some(std::time::Instant::now() + Duration::from_secs_f32(TRIGGER_SECS)),
+            _ => Some(std::time::Instant::now() + Duration::from_secs_f32(secs.clamp(0.5, 600.0))),
         };
         self.triggered.insert(id, until);
-        self.push_program();
         if restart {
-            self.engine.restart_capture(&source.kind);
+            // Se reinicia tras mandar la escena (ver `restart_pending`).
+            self.restart_pending.push(source.kind);
         }
+        true
+    }
+
+    /// Un evento del directo (suscripción, raid, bits…): dispara las fuentes de
+    /// su regla. Si otro evento se está viendo, espera su turno.
+    pub fn stream_event(&mut self, info: crate::config::StreamEventInfo, cx: &mut Context<Self>) {
+        let Some(action) = self.config.action_for(&info).cloned() else { return };
+        if !self.event_shown.is_empty() {
+            if self.event_queue.len() < MAX_QUEUED_EVENTS {
+                self.event_queue.push_back((action, info));
+            }
+            return;
+        }
+        self.show_event(action, info, cx);
+    }
+
+    fn show_event(&mut self, action: crate::config::EventAction, info: crate::config::StreamEventInfo, cx: &mut Context<Self>) {
+        let mut shown = Vec::new();
+        for &id in &action.sources {
+            self.trigger_events.insert(id, info.clone());
+            if self.fire_source(id, action.secs) {
+                shown.push(id);
+            } else {
+                self.trigger_events.remove(&id);
+            }
+        }
+        self.event_shown = shown;
+        self.push_program();
         self.watch_triggers(cx);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn queued_events(&self) -> usize {
+        self.event_queue.len()
+    }
+
+    // ----- reglas de eventos (Ajustes → Eventos) -----
+
+    pub fn add_event_action(&mut self, cx: &mut Context<Self>) {
+        self.config.event_actions.push(crate::config::EventAction::default());
+        self.settings_changed(cx);
+    }
+
+    pub fn remove_event_action(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.config.event_actions.retain(|a| a.id != id);
+        self.settings_changed(cx);
+    }
+
+    pub fn edit_event_action(&mut self, id: u64, edit: impl FnOnce(&mut crate::config::EventAction), cx: &mut Context<Self>) {
+        if let Some(action) = self.config.event_actions.iter_mut().find(|a| a.id == id) {
+            edit(action);
+            self.settings_changed(cx);
+        }
+    }
+
+    /// Prueba una regla desde Ajustes, con datos de ejemplo.
+    pub fn test_event_action(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(action) = self.config.event_actions.iter().find(|a| a.id == id).cloned() else { return };
+        let user = self.twitch.read(cx).user.as_ref().map_or_else(|| "midudev".to_string(), |u| u.display_name.clone());
+        let amount = match action.event {
+            crate::config::StreamEvent::Subscription => 1,
+            _ => action.min.max(match action.event {
+                crate::config::StreamEvent::Bits => 100,
+                crate::config::StreamEvent::Raid => 25,
+                crate::config::StreamEvent::Gift => 5,
+                _ => 6,
+            }),
+        };
+        let message = tr("¡Esto es una prueba!", "This is a test!").to_string();
+        let info = crate::config::StreamEventInfo { event: action.event, user, amount, message };
+        // Una prueba no espera turno.
+        self.show_event(action, info, cx);
     }
 
     /// Mientras haya disparos, comprueba cada poco si alguno ha terminado.
@@ -1074,9 +1178,17 @@ impl MainView {
         if !ended.is_empty() {
             for id in &ended {
                 self.triggered.remove(id);
+                self.trigger_events.remove(id);
             }
-            self.push_program();
-            cx.notify();
+            self.event_shown.retain(|id| self.triggered.contains_key(id));
+            let next = if self.event_shown.is_empty() { self.event_queue.pop_front() } else { None };
+            match next {
+                Some((action, info)) => self.show_event(action, info, cx),
+                None => {
+                    self.push_program();
+                    cx.notify();
+                }
+            }
         }
         self.trigger_watch = !self.triggered.is_empty();
         self.trigger_watch

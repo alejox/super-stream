@@ -102,17 +102,18 @@ impl Render for SettingsTabs {
 }
 
 /// Pestañas de Ajustes, en el idioma actual.
-fn tabs() -> [&'static str; 6] {
+fn tabs() -> [&'static str; 7] {
     [
         tr("Emisión", "Stream"),
         tr("Salida", "Output"),
         tr("Vídeo", "Video"),
         tr("Audio", "Audio"),
         tr("Grabación", "Recording"),
+        tr("Eventos", "Events"),
         tr("General", "General"),
     ]
 }
-const TAB_COUNT: usize = 6;
+const TAB_COUNT: usize = 7;
 const BODY_HEIGHT: f32 = 470.;
 
 impl SettingsView {
@@ -1142,6 +1143,152 @@ impl SettingsView {
             )
     }
 
+    /// Reglas: con tal evento del directo (desde tal cantidad), se disparan
+    /// estas fuentes de la capa global.
+    fn events_tab(&self, cx: &mut Context<Self>) -> Div {
+        use crate::config::StreamEvent;
+        let main = &self.main;
+        let m = main.read(cx);
+        let actions = m.config.event_actions.clone();
+        let layer: Vec<(u64, String)> =
+            m.config.overlay().map(|o| o.sources.iter().rev().map(|s| (s.id, s.name.clone())).collect()).unwrap_or_default();
+        let cx: &App = cx;
+        let theme = cx.theme();
+        let rules = actions.iter().enumerate().map(|(ix, action)| {
+            let id = action.id;
+            let events = StreamEvent::ALL.iter().map(|e| (e.label().to_string(), (id, *e))).collect();
+            let unit = action.event.amount_label();
+            let thresholds = action
+                .event
+                .thresholds()
+                .iter()
+                .map(|&n| {
+                    let label = if n == 0 { tr("Siempre", "Always").to_string() } else { trf!("Desde {n} {unit}", "From {n} {unit}") };
+                    (label, (id, n))
+                })
+                .collect();
+            let secs = [3u32, 4, 5, 6, 8, 10, 15, 20, 30]
+                .iter()
+                .map(|&s| (trf!("{s} s", "{s} s"), (id, s)))
+                .collect();
+            let chips = layer.iter().enumerate().map(|(chip, (source, name))| {
+                let source = *source;
+                let picked = action.sources.contains(&source);
+                Button::new(("event-source", ix * 1000 + chip))
+                    .small()
+                    .label(name.clone())
+                    .when(picked, |b| b.primary().icon(IconName::Check))
+                    .when(!picked, |b| b.outline())
+                    .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
+                        m.edit_event_action(
+                            id,
+                            |a| {
+                                if !a.sources.contains(&source) {
+                                    a.sources.push(source);
+                                } else {
+                                    a.sources.retain(|s| *s != source);
+                                }
+                            },
+                            cx,
+                        )
+                    }))
+            });
+            let missing = action.sources.iter().filter(|s| !layer.iter().any(|(id, _)| id == *s)).count();
+            v_flex()
+                .gap_2()
+                .p_3()
+                .mb_2()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Switch::new(("event-enabled", ix))
+                                .small()
+                                .checked(action.enabled)
+                                .on_change(on(main, move |m, checked: &bool, _, cx| {
+                                    let checked = *checked;
+                                    m.edit_event_action(id, |a| a.enabled = checked, cx)
+                                })),
+                        )
+                        .child(choice(("event-kind", ix), main, events, (id, action.event), false, |m, (id, event), cx| {
+                            m.edit_event_action(
+                                id,
+                                |a| {
+                                    a.event = event;
+                                    if !event.thresholds().contains(&a.min) {
+                                        a.min = 0;
+                                    }
+                                },
+                                cx,
+                            )
+                        }))
+                        .child(choice(("event-min", ix), main, thresholds, (id, action.min), action.event.thresholds().len() < 2, |m, (id, min), cx| {
+                            m.edit_event_action(id, |a| a.min = min, cx)
+                        }))
+                        .child(choice(("event-secs", ix), main, secs, (id, action.secs.round() as u32), false, |m, (id, secs), cx| {
+                            m.edit_event_action(id, |a| a.secs = secs as f32, cx)
+                        }))
+                        .child(div().flex_1())
+                        .child(
+                            Button::new(("event-test", ix))
+                                .small()
+                                .outline()
+                                .icon(super::AppIcon::Zap.icon())
+                                .label(tr("Probar", "Test"))
+                                .disabled(action.sources.is_empty())
+                                .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.test_event_action(id, cx))),
+                        )
+                        .child(
+                            Button::new(("event-remove", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Delete)
+                                .tooltip(tr("Quitar esta regla", "Remove this rule"))
+                                .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.remove_event_action(id, cx))),
+                        ),
+                )
+                .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
+                    "Fuentes de la capa global que se disparan (el tiempo es para las que no son vídeo ni sonido):",
+                    "Global layer sources to trigger (the time applies to anything that isn't a video or sound):",
+                )))
+                .child(h_flex().flex_wrap().gap_1p5().children(chips).when(layer.is_empty(), |el| {
+                    el.child(div().text_xs().text_color(palette::warn()).child(tr(
+                        "La capa global está vacía: añade allí tu GIF, vídeo, sonido o texto.",
+                        "The global layer is empty: add your GIF, video, sound or text there.",
+                    )))
+                }))
+                .when(missing > 0, |el| {
+                    el.child(div().text_xs().text_color(theme.muted_foreground).child(tr(
+                        "Alguna fuente de esta regla ya no está en la capa global.",
+                        "Some source in this rule is no longer in the global layer.",
+                    )))
+                })
+        });
+        v_flex()
+            .child(div().pb_1().text_sm().font_semibold().child(tr("Alertas automáticas", "Automatic alerts")))
+            .child(div().pb_3().text_xs().text_color(theme.muted_foreground).child(tr(
+                "Cuando llega una suscripción, un regalo, un raid o bits en Twitch, se disparan las fuentes de la capa global que elijas. Si llegan varios a la vez, salen de uno en uno. En los textos puedes usar {usuario}, {cantidad} y {mensaje}. Con varias reglas del mismo evento gana la de umbral más alto.",
+                "When a Twitch subscription, gift, raid or bits arrive, the global layer sources you pick are triggered. If several arrive at once, they play one after another. Texts can use {user}, {amount} and {message}. With several rules for the same event, the highest threshold wins.",
+            )))
+            .when(actions.is_empty(), |el| {
+                el.child(div().py_1p5().text_sm().text_color(theme.muted_foreground).child(tr("Todavía no hay reglas.", "No rules yet.")))
+            })
+            .children(rules)
+            .child(
+                h_flex().pt_1().child(
+                    Button::new("event-add")
+                        .outline()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label(tr("Añadir regla", "Add rule"))
+                        .on_click(on(main, |m, _: &ClickEvent, _, cx| m.add_event_action(cx))),
+                ),
+            )
+    }
+
     fn mouse_tab(&self, cx: &mut Context<Self>) -> Div {
         let main = &self.main;
         let m = main.read(cx);
@@ -1314,6 +1461,7 @@ impl Render for SettingsView {
             2 => self.video_tab(cx),
             3 => self.audio_tab(cx),
             4 => self.record_tab(cx),
+            5 => self.events_tab(cx),
             _ => self.mouse_tab(cx),
         };
         // Las pestañas las pinta el diálogo (ver `open_tab`): aquí sólo el cuerpo.

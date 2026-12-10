@@ -45,6 +45,8 @@ pub enum NoticeKind {
     Gift { bundled: bool },
     Raid,
     Streak,
+    /// Mensaje con bits.
+    Cheer,
     Other,
 }
 
@@ -63,6 +65,9 @@ pub struct ChatMessage {
     pub emotes: Vec<(Range<usize>, String)>,
     /// Suscripción, raid, anuncio… (el texto puede estar vacío).
     pub notice: Option<(NoticeKind, String)>,
+    /// Lo que cuenta el aviso: meses de suscripción, suscripciones regaladas,
+    /// espectadores del raid o bits (0 si no cuenta nada).
+    pub amount: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -458,8 +463,22 @@ fn emotes(tag: Option<&str>, text: &str) -> Vec<(Range<usize>, String)> {
     found
 }
 
-/// Qué cuenta un USERNOTICE, sin el nombre de su autor.
-fn notice(msg: &IrcMessage) -> (NoticeKind, String) {
+/// Qué cuenta un USERNOTICE, sin el nombre de su autor, y su cantidad (ver `ChatMessage::amount`).
+fn notice(msg: &IrcMessage) -> (NoticeKind, String, u32) {
+    let param = |name: &str| msg.tag(&format!("msg-param-{name}"));
+    let count = |name: &str| param(name).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+    let amount = match msg.tag("msg-id").unwrap_or_default() {
+        "sub" | "resub" => count("cumulative-months").max(1),
+        "subgift" => 1,
+        "submysterygift" => count("mass-gift-count").max(1),
+        "raid" => count("viewerCount"),
+        _ => 0,
+    };
+    let (kind, text) = notice_text(msg);
+    (kind, text, amount)
+}
+
+fn notice_text(msg: &IrcMessage) -> (NoticeKind, String) {
     let param = |name: &str| msg.tag(&format!("msg-param-{name}"));
     let count = |name: &str| param(name).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
     match msg.tag("msg-id").unwrap_or_default() {
@@ -522,6 +541,7 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
                 Some(rest) => (rest.trim_end_matches('\u{1}').to_string(), true),
                 None => (raw, false),
             };
+            let bits = msg.tag("bits").and_then(|b| b.parse::<u32>().ok()).filter(|b| *b > 0);
             Some(ChatEvent::Message(ChatMessage {
                 id: msg.tag("id").unwrap_or_default().to_string(),
                 login: msg.nick.clone().unwrap_or_default(),
@@ -531,12 +551,14 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
                 text,
                 action,
                 badges: badges(msg.tag("badges")),
-                notice: None,
+                notice: bits.map(|n| (NoticeKind::Cheer, if n == 1 { "1 bit".to_string() } else { format!("{n} bits") })),
+                amount: bits.unwrap_or(0),
             }))
         }
         // Suscripciones, regalos, raids, anuncios…
         "USERNOTICE" => {
             let text = msg.trailing.clone().unwrap_or_default();
+            let (kind, notice_text, amount) = notice(msg);
             Some(ChatEvent::Message(ChatMessage {
                 id: msg.tag("id").unwrap_or_default().to_string(),
                 login: msg.tag("login").unwrap_or_default().to_string(),
@@ -546,7 +568,8 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
                 text,
                 action: false,
                 badges: badges(msg.tag("badges")),
-                notice: Some(notice(msg)),
+                notice: Some((kind, notice_text)),
+                amount,
             }))
         }
         "NOTICE" => msg.trailing.clone().map(ChatEvent::Notice),
@@ -677,6 +700,23 @@ mod tests {
             expect(NoticeKind::Gift { bundled: true }, "Regala una suscripción a Ana", "")
         );
         assert_eq!(event("msg-id=otro;system-msg=Algo\\snuevo", ""), expect(NoticeKind::Other, "Algo nuevo", ""));
+    }
+
+    #[test]
+    fn notices_carry_their_amount() {
+        let amount = |line: &str| match to_event(&parse(line).unwrap(), "midudev") {
+            Some(ChatEvent::Message(m)) => (m.notice.map(|(kind, _)| kind), m.amount),
+            other => panic!("{other:?}"),
+        };
+        let notice = |tags: &str| amount(&format!("@login=fan;{tags} :tmi.twitch.tv USERNOTICE #midudev"));
+        assert_eq!(notice("msg-id=resub;msg-param-cumulative-months=7"), (Some(NoticeKind::Subscription { renewal: true }), 7));
+        assert_eq!(notice("msg-id=sub"), (Some(NoticeKind::Subscription { renewal: false }), 1));
+        assert_eq!(notice("msg-id=submysterygift;msg-param-mass-gift-count=20"), (Some(NoticeKind::Gift { bundled: false }), 20));
+        assert_eq!(notice("msg-id=raid;msg-param-viewerCount=42"), (Some(NoticeKind::Raid), 42));
+        let cheer = amount("@bits=500;display-name=Ana :ana!ana@ana.tmi.twitch.tv PRIVMSG #midudev :cheer500 ¡vamos!");
+        assert_eq!(cheer, (Some(NoticeKind::Cheer), 500));
+        let plain = amount("@display-name=Ana :ana!ana@ana.tmi.twitch.tv PRIVMSG #midudev :hola");
+        assert_eq!(plain, (None, 0));
     }
 
     #[test]

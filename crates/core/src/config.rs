@@ -1774,6 +1774,119 @@ pub struct Config {
     /// Botones extra del ratón asignados en Ajustes → Ratón. Funcionan aunque
     /// la app esté en segundo plano (con el permiso de Accesibilidad).
     pub mouse_buttons: Vec<MouseBinding>,
+    /// Qué fuentes se disparan con cada evento del directo (suscripción, raid…).
+    pub event_actions: Vec<EventAction>,
+}
+
+/// Un evento del directo que puede disparar fuentes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StreamEvent {
+    #[default]
+    Subscription,
+    Resubscription,
+    /// Una o varias suscripciones regaladas (un aviso por regalo).
+    Gift,
+    Raid,
+    Bits,
+}
+
+impl StreamEvent {
+    pub const ALL: [StreamEvent; 5] =
+        [StreamEvent::Subscription, StreamEvent::Resubscription, StreamEvent::Gift, StreamEvent::Raid, StreamEvent::Bits];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StreamEvent::Subscription => tr("Suscripción nueva", "New subscription"),
+            StreamEvent::Resubscription => tr("Renovación de suscripción", "Resubscription"),
+            StreamEvent::Gift => tr("Suscripciones regaladas", "Gifted subscriptions"),
+            StreamEvent::Raid => "Raid",
+            StreamEvent::Bits => "Bits",
+        }
+    }
+
+    /// Qué cuenta `StreamEventInfo::amount` en este evento.
+    pub fn amount_label(self) -> &'static str {
+        match self {
+            StreamEvent::Subscription | StreamEvent::Resubscription => tr("meses", "months"),
+            StreamEvent::Gift => tr("regaladas", "gifted"),
+            StreamEvent::Raid => tr("espectadores", "viewers"),
+            StreamEvent::Bits => "bits",
+        }
+    }
+
+    /// Umbrales que se ofrecen para «desde cuánto» (0: siempre).
+    pub fn thresholds(self) -> &'static [u32] {
+        match self {
+            StreamEvent::Subscription => &[0],
+            StreamEvent::Resubscription => &[0, 3, 6, 12, 24, 36],
+            StreamEvent::Gift => &[0, 5, 10, 20, 50, 100],
+            StreamEvent::Raid => &[0, 5, 10, 25, 50, 100, 500],
+            StreamEvent::Bits => &[0, 100, 500, 1000, 5000, 10000],
+        }
+    }
+}
+
+/// Lo que ha pasado en el directo: quién y cuánto.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StreamEventInfo {
+    pub event: StreamEvent,
+    pub user: String,
+    /// Meses, suscripciones regaladas, espectadores del raid o bits.
+    pub amount: u32,
+    pub message: String,
+}
+
+impl StreamEventInfo {
+    /// Sustituye `{usuario}`, `{cantidad}` y `{mensaje}` (o `{user}`,
+    /// `{amount}`, `{message}`) en el texto de una fuente.
+    pub fn fill(&self, text: &str) -> String {
+        if !text.contains('{') {
+            return text.to_string();
+        }
+        let amount = self.amount.to_string();
+        [
+            ("{usuario}", self.user.as_str()),
+            ("{user}", self.user.as_str()),
+            ("{cantidad}", amount.as_str()),
+            ("{amount}", amount.as_str()),
+            ("{mensaje}", self.message.as_str()),
+            ("{message}", self.message.as_str()),
+        ]
+        .iter()
+        .fold(text.to_string(), |text, (key, value)| text.replace(key, value))
+    }
+}
+
+/// Regla: con este evento (desde `min`), se disparan estas fuentes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EventAction {
+    pub id: u64,
+    pub enabled: bool,
+    pub event: StreamEvent,
+    /// Desde cuántos meses, regalos, espectadores o bits (0: siempre).
+    pub min: u32,
+    /// Fuentes que se disparan (por id).
+    pub sources: Vec<u64>,
+    /// Segundos que se ven las fuentes que no son vídeo ni sonido (éstos, hasta acabar).
+    pub secs: f32,
+}
+
+impl Default for EventAction {
+    fn default() -> Self {
+        Self { id: new_id(), enabled: true, event: StreamEvent::default(), min: 0, sources: Vec::new(), secs: 6.0 }
+    }
+}
+
+impl Config {
+    /// La regla que corresponde a un evento: de las activas de ese evento que
+    /// alcanza, la de umbral más alto (así 1000 bits pueden tener su propia alerta).
+    pub fn action_for(&self, info: &StreamEventInfo) -> Option<&EventAction> {
+        self.event_actions
+            .iter()
+            .filter(|a| a.enabled && a.event == info.event && info.amount >= a.min && !a.sources.is_empty())
+            .max_by_key(|a| a.min)
+    }
 }
 
 /// Un botón extra del ratón y lo que hace.
@@ -1886,6 +1999,7 @@ impl Default for Config {
             youtube: None,
             youtube_client: YouTubeClient::default(),
             mouse_buttons: Vec::new(),
+            event_actions: Vec::new(),
         }
     }
 }
@@ -2713,6 +2827,24 @@ mod countdown_tests {
         assert_eq!(shown(true, false), CountdownState::Running { ends_at_ms: 5_000 }, "reanuda");
         assert_eq!(shown(false, true), CountdownState::Stopped);
         assert_eq!(shown(false, false), paused);
+    }
+
+    #[core::prelude::v1::test]
+    fn events_pick_the_highest_threshold_and_fill_placeholders() {
+        let mut config = Config::default();
+        let rule = |min, source| EventAction { event: StreamEvent::Bits, min, sources: vec![source], ..EventAction::default() };
+        config.event_actions = vec![rule(0, 1), rule(1000, 2), rule(100, 3)];
+        config.event_actions.push(EventAction { event: StreamEvent::Raid, sources: vec![9], ..EventAction::default() });
+        let info = |amount| StreamEventInfo { event: StreamEvent::Bits, user: "Ana".into(), amount, message: "¡Hola!".into() };
+        assert_eq!(config.action_for(&info(50)).map(|a| a.sources[0]), Some(1));
+        assert_eq!(config.action_for(&info(500)).map(|a| a.sources[0]), Some(3));
+        assert_eq!(config.action_for(&info(5000)).map(|a| a.sources[0]), Some(2));
+        config.event_actions[1].enabled = false;
+        assert_eq!(config.action_for(&info(5000)).map(|a| a.sources[0]), Some(3));
+        assert_eq!(info(5000).fill("{usuario} manda {cantidad} bits: {mensaje}"), "Ana manda 5000 bits: ¡Hola!");
+        assert_eq!(info(1).fill("{user} {amount}"), "Ana 1");
+        let sub = StreamEventInfo { event: StreamEvent::Subscription, ..info(1) };
+        assert!(config.action_for(&sub).is_none());
     }
 
     #[core::prelude::v1::test]

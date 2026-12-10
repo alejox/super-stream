@@ -198,6 +198,7 @@ impl Twitch {
             badges: badges.iter().map(|b| (b.to_string(), "1".to_string())).collect(),
             emotes: Vec::new(),
             notice: None,
+            amount: 0,
         };
         self.on_chat_event(ChatEvent::Message(message("midudev", "¡Hola a todos!", &["broadcaster"])), cx);
         self.on_chat_event(ChatEvent::Message(message("viewer", "hola midu, un texto bastante largo para que tenga que partirse en varias líneas dentro del panel", &["subscriber", "vip"])), cx);
@@ -541,6 +542,7 @@ impl Twitch {
     fn on_chat_batch(&mut self, events: impl IntoIterator<Item = ChatEvent>, cx: &mut Context<Self>) {
         let mut lines = Vec::new();
         let mut alerts = Vec::new();
+        let mut stream_events = Vec::new();
         let flush = |chat: &Entity<Chat>, lines: &mut Vec<Line>, cx: &mut Context<Self>| {
             if !lines.is_empty() {
                 let batch = std::mem::take(lines);
@@ -560,6 +562,7 @@ impl Twitch {
                         self.ensure_badge(badge, cx);
                     }
                     let alert = message.notice.as_ref().and_then(|(kind, _)| alert_event(*kind));
+                    stream_events.extend(stream_event(&message));
                     let message = to_message(message);
                     if let Some(event) = alert {
                         alerts.push((event, message.clone()));
@@ -595,6 +598,13 @@ impl Twitch {
         flush(&self.chat, &mut lines, cx);
         if !alerts.is_empty() {
             self.chat.update(cx, |c, cx| c.queue_twitch_alerts(alerts, cx));
+        }
+        if !stream_events.is_empty() {
+            // Puede llegar en plena actualización de `MainView`: se le pasa después.
+            let main = self.main.clone();
+            cx.defer(move |cx| {
+                main.update(cx, |m, cx| stream_events.into_iter().for_each(|e| m.stream_event(e, cx))).ok();
+            });
         }
     }
 
@@ -659,6 +669,7 @@ impl Twitch {
                 .filter_map(|range| Some((range.clone(), self.emotes.get(&text[range])?.clone())))
                 .collect(),
             notice: None,
+            amount: 0,
         };
         self.push(Line::Message(to_message(message)), cx);
         cx.notify();
@@ -934,6 +945,21 @@ async fn run_login(
     Ok((client, user, key))
 }
 
+/// El evento del directo que cuenta un mensaje (suscripción, raid, bits…), si alguno.
+fn stream_event(message: &ChatMessage) -> Option<crate::config::StreamEventInfo> {
+    use crate::config::StreamEvent;
+    let event = match message.notice.as_ref()?.0 {
+        NoticeKind::Subscription { renewal: false } => StreamEvent::Subscription,
+        NoticeKind::Subscription { renewal: true } => StreamEvent::Resubscription,
+        NoticeKind::Gift { bundled: false } => StreamEvent::Gift,
+        NoticeKind::Raid => StreamEvent::Raid,
+        NoticeKind::Cheer => StreamEvent::Bits,
+        _ => return None,
+    };
+    let user = if message.display_name.is_empty() { message.login.clone() } else { message.display_name.clone() };
+    Some(crate::config::StreamEventInfo { event, user, amount: message.amount, message: message.text.trim().to_string() })
+}
+
 /// Qué alerta merece un aviso de Twitch, si alguna.
 fn alert_event(kind: NoticeKind) -> Option<TwitchAlertEvent> {
     match kind {
@@ -962,6 +988,7 @@ fn to_message(m: ChatMessage) -> combined::Message {
                 NoticeKind::Gift { .. } => AppIcon::Gift,
                 NoticeKind::Raid => AppIcon::Users,
                 NoticeKind::Streak => AppIcon::Flame,
+                NoticeKind::Cheer => AppIcon::Sparkles,
                 NoticeKind::Other => AppIcon::Sparkles,
             },
             text,

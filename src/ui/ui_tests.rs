@@ -356,7 +356,7 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     main.update(cx, |m, cx| m.set_editing(Canvas::Vertical, cx));
-    for tab in 0..6 {
+    for tab in 0..7 {
         cx.update_window(handle, |_, window, cx| {
             main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx));
             frame(window, cx);
@@ -456,6 +456,29 @@ fn global_layer_is_edited_apart_and_never_becomes_the_active_scene(cx: &mut Test
         assert!(!m.editing_overlay);
         m.undo(cx);
         assert_ne!(m.config.active_scene, m.config.overlay().unwrap().id);
+        m.engine.shutdown();
+    });
+}
+
+#[gpui_kit::test]
+fn stream_events_trigger_their_rule_one_at_a_time(cx: &mut TestAppContext) {
+    use crate::config::{EventAction, StreamEvent, StreamEventInfo};
+    let (_handle, main) = open(cx);
+    main.update(cx, |m, cx| {
+        m.edit_overlay(cx);
+        let text = m.add_source("Gracias".into(), SourceKind::Text { text: "¡Gracias {usuario}!".into(), size: 64.0, rgb: 0xFFFFFF }, cx);
+        m.edit_source(text, |s| s.visible = false);
+        m.config.event_actions.push(EventAction { event: StreamEvent::Bits, min: 100, sources: vec![text], ..EventAction::default() });
+        let bits = |amount| StreamEventInfo { event: StreamEvent::Bits, user: "Ana".into(), amount, message: String::new() };
+        // Por debajo del umbral no pasa nada.
+        m.stream_event(bits(50), cx);
+        assert!(!m.is_triggered(text));
+        m.stream_event(bits(500), cx);
+        assert!(m.is_triggered(text));
+        // El siguiente espera a que acabe el que se ve.
+        m.stream_event(bits(1000), cx);
+        assert!(m.is_triggered(text));
+        assert_eq!(m.queued_events(), 1);
         m.engine.shutdown();
     });
 }
