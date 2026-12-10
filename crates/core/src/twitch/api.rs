@@ -17,7 +17,7 @@ const HELIX: &str = "https://api.twitch.tv/helix";
 pub const SCOPES: &str = "channel:read:stream_key channel:manage:broadcast chat:read chat:edit \
     moderator:manage:banned_users moderator:manage:chat_messages moderator:manage:chat_settings \
     moderator:manage:announcements moderator:manage:shoutouts channel:manage:raids \
-    channel:manage:moderators channel:manage:vips channel:edit:commercial";
+    channel:manage:moderators channel:manage:vips channel:edit:commercial moderator:read:followers";
 
 /// Permisos de `SCOPES` que no concede el token.
 pub fn missing_scopes(granted: &[String]) -> Vec<&'static str> {
@@ -162,6 +162,37 @@ pub struct Category {
 #[derive(Deserialize)]
 struct Data<T> {
     data: Vec<T>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Follower {
+    pub user_id: String,
+    #[serde(default)]
+    pub user_login: String,
+    #[serde(default)]
+    pub user_name: String,
+}
+
+/// Detecta seguidores nuevos comparando cada consulta con lo ya visto. La
+/// primera sólo apunta los que había. Cada cuenta avisa una vez por sesión,
+/// aunque deje de seguir y vuelva (así no se puede abusar de las alertas).
+#[derive(Debug, Default)]
+pub struct NewFollowers {
+    seen: std::collections::HashSet<String>,
+    primed: bool,
+}
+
+impl NewFollowers {
+    /// Los de `latest` (del más reciente al más antiguo) que no se habían visto,
+    /// en el orden en que siguieron.
+    pub fn update(&mut self, latest: &[Follower]) -> Vec<Follower> {
+        let fresh: Vec<Follower> = latest.iter().filter(|f| !self.seen.contains(&f.user_id)).cloned().collect();
+        self.seen.extend(fresh.iter().map(|f| f.user_id.clone()));
+        if !std::mem::replace(&mut self.primed, true) {
+            return Vec::new();
+        }
+        fresh.into_iter().rev().collect()
+    }
 }
 
 struct Session {
@@ -317,6 +348,13 @@ impl Client {
         }
         let data: Data<Stream> = self.helix("GET", &format!("/streams?user_id={}", http::encode(user_id)), None)?.json()?;
         Ok(data.data.first().map(|s| s.viewer_count))
+    }
+
+    /// Últimos seguidores del canal, del más reciente al más antiguo.
+    pub fn recent_followers(&self, broadcaster_id: &str) -> Result<Vec<Follower>> {
+        let path = format!("/channels/followers?broadcaster_id={}&first=20", http::encode(broadcaster_id));
+        let data: Data<Follower> = self.helix("GET", &path, None)?.json()?;
+        Ok(data.data)
     }
 
     pub fn channel(&self, broadcaster_id: &str) -> Result<ChannelInfo> {
@@ -566,5 +604,32 @@ mod tests {
         let info = &data.data[0];
         assert_eq!(info.game_name, "Software and Game Development");
         assert_eq!(info.tags, ["Español", "programacion"]);
+    }
+}
+
+#[cfg(test)]
+mod follower_tests {
+    use super::*;
+
+    fn follower(id: &str) -> Follower {
+        Follower { user_id: id.into(), user_login: id.into(), user_name: id.to_uppercase() }
+    }
+
+    #[test]
+    fn only_new_followers_and_once_each() {
+        let mut follows = NewFollowers::default();
+        assert!(follows.update(&[follower("b"), follower("a")]).is_empty(), "la primera consulta sólo apunta");
+        let new = follows.update(&[follower("d"), follower("c"), follower("b"), follower("a")]);
+        assert_eq!(new.iter().map(|f| f.user_id.as_str()).collect::<Vec<_>>(), ["c", "d"]);
+        assert!(follows.update(&[follower("d"), follower("c")]).is_empty());
+        // Deja de seguir y vuelve: no avisa otra vez.
+        assert!(follows.update(&[follower("a"), follower("d")]).is_empty());
+    }
+
+    #[test]
+    fn parses_followers() {
+        let body = r#"{"total":2,"data":[{"user_id":"1","user_login":"ana","user_name":"Ana","followed_at":"2024-01-01T00:00:00Z"}],"pagination":{}}"#;
+        let data: Data<Follower> = serde_json::from_str(body).unwrap();
+        assert_eq!(data.data, vec![Follower { user_id: "1".into(), user_login: "ana".into(), user_name: "Ana".into() }]);
     }
 }

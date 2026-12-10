@@ -1150,8 +1150,19 @@ impl SettingsView {
         let main = &self.main;
         let m = main.read(cx);
         let actions = m.config.event_actions.clone();
-        let layer: Vec<(u64, String)> =
-            m.config.overlay().map(|o| o.sources.iter().rev().map(|s| (s.id, s.name.clone())).collect()).unwrap_or_default();
+        // Lo que se puede disparar: la capa global y, debajo, cada escena.
+        let groups: Vec<(String, Vec<(u64, String)>)> = m
+            .config
+            .overlay()
+            .into_iter()
+            .chain(m.config.regular_scenes())
+            .map(|scene| {
+                let title = if scene.overlay { tr("Capa global", "Global layer").to_string() } else { scene.name.clone() };
+                (title, scene.sources.iter().rev().map(|s| (s.id, s.name.clone())).collect::<Vec<_>>())
+            })
+            .filter(|(_, sources)| !sources.is_empty())
+            .collect();
+        let overlay_empty = m.config.overlay().is_none_or(|o| o.sources.is_empty());
         let cx: &App = cx;
         let theme = cx.theme();
         let rules = actions.iter().enumerate().map(|(ix, action)| {
@@ -1171,12 +1182,11 @@ impl SettingsView {
                 .iter()
                 .map(|&s| (trf!("{s} s", "{s} s"), (id, s)))
                 .collect();
-            let chips = layer.iter().enumerate().map(|(chip, (source, name))| {
-                let source = *source;
+            let chip_button = |chip: usize, source: u64, name: &str| {
                 let picked = action.sources.contains(&source);
-                Button::new(("event-source", ix * 1000 + chip))
+                Button::new(("event-source", ix * 10_000 + chip))
                     .small()
-                    .label(name.clone())
+                    .label(name.to_string())
                     .when(picked, |b| b.primary().icon(IconName::Check))
                     .when(!picked, |b| b.outline())
                     .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
@@ -1192,8 +1202,25 @@ impl SettingsView {
                             cx,
                         )
                     }))
-            });
-            let missing = action.sources.iter().filter(|s| !layer.iter().any(|(id, _)| id == *s)).count();
+            };
+            let mut chip = 0;
+            let mut sections = Vec::new();
+            for (title, sources) in &groups {
+                let buttons: Vec<_> = sources
+                    .iter()
+                    .map(|(source, name)| {
+                        chip += 1;
+                        chip_button(chip, *source, name)
+                    })
+                    .collect();
+                sections.push(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().font_semibold().text_color(theme.muted_foreground).child(title.clone()))
+                        .child(h_flex().flex_wrap().gap_1p5().children(buttons)),
+                );
+            }
+            let missing = action.sources.iter().filter(|s| !groups.iter().any(|(_, g)| g.iter().any(|(id, _)| id == *s))).count();
             v_flex()
                 .gap_2()
                 .p_3()
@@ -1251,27 +1278,28 @@ impl SettingsView {
                         ),
                 )
                 .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
-                    "Fuentes de la capa global que se disparan (el tiempo es para las que no son vídeo ni sonido):",
-                    "Global layer sources to trigger (the time applies to anything that isn't a video or sound):",
+                    "Fuentes que se disparan (el tiempo es para las que no son vídeo ni sonido). Las de la capa global se ven en cualquier escena; las de una escena, sólo si esa escena está al aire:",
+                    "Sources to trigger (the time applies to anything that isn't a video or sound). Global layer sources show on any scene; a scene's sources only while that scene is on air:",
                 )))
-                .child(h_flex().flex_wrap().gap_1p5().children(chips).when(layer.is_empty(), |el| {
+                .children(sections)
+                .when(overlay_empty, |el| {
                     el.child(div().text_xs().text_color(palette::warn()).child(tr(
-                        "La capa global está vacía: añade allí tu GIF, vídeo, sonido o texto.",
-                        "The global layer is empty: add your GIF, video, sound or text there.",
+                        "Consejo: pon tus alertas (GIF, vídeo, sonido o texto) en la capa global para que salgan en todas las escenas.",
+                        "Tip: put your alerts (GIF, video, sound or text) in the global layer so they show on every scene.",
                     )))
-                }))
+                })
                 .when(missing > 0, |el| {
                     el.child(div().text_xs().text_color(theme.muted_foreground).child(tr(
-                        "Alguna fuente de esta regla ya no está en la capa global.",
-                        "Some source in this rule is no longer in the global layer.",
+                        "Alguna fuente de esta regla ya no existe.",
+                        "Some source in this rule no longer exists.",
                     )))
                 })
         });
         v_flex()
             .child(div().pb_1().text_sm().font_semibold().child(tr("Alertas automáticas", "Automatic alerts")))
             .child(div().pb_3().text_xs().text_color(theme.muted_foreground).child(tr(
-                "Cuando llega una suscripción, un regalo, un raid o bits en Twitch, se disparan las fuentes de la capa global que elijas. Si llegan varios a la vez, salen de uno en uno. En los textos puedes usar {usuario}, {cantidad} y {mensaje}. Con varias reglas del mismo evento gana la de umbral más alto.",
-                "When a Twitch subscription, gift, raid or bits arrive, the global layer sources you pick are triggered. If several arrive at once, they play one after another. Texts can use {user}, {amount} and {message}. With several rules for the same event, the highest threshold wins.",
+                "Cuando llega un seguidor, una suscripción, un regalo, un raid o bits en Twitch, o un Super Chat o un miembro en YouTube, se disparan las fuentes que elijas. Si llegan varios a la vez, salen de uno en uno. En los textos puedes usar {usuario}, {cantidad} y {mensaje}. Con varias reglas del mismo evento gana la de umbral más alto.",
+                "When a Twitch follower, subscription, gift, raid or bits arrive, or a YouTube Super Chat or member, the sources you pick are triggered. If several arrive at once, they play one after another. Texts can use {user}, {amount} and {message}. With several rules for the same event, the highest threshold wins.",
             )))
             .when(actions.is_empty(), |el| {
                 el.child(div().py_1p5().text_sm().text_color(theme.muted_foreground).child(tr("Todavía no hay reglas.", "No rules yet.")))

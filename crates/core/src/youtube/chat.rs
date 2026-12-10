@@ -107,6 +107,9 @@ pub struct Message {
     pub text: String,
     /// Super Chat / Super Sticker: importe ya formateado («5,00 €»).
     pub amount: Option<String>,
+    /// Si es un aviso que puede disparar alertas: cuál y su cantidad (importe
+    /// en unidades enteras de su moneda, o meses del hito de miembro).
+    pub alert: Option<(Alert, u32)>,
     /// Nivel del importe (de 1 a 11): decide su color.
     pub tier: u64,
     pub owner: bool,
@@ -117,11 +120,24 @@ pub struct Message {
     pub avatar: String,
 }
 
+/// Avisos de YouTube que pueden disparar alertas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alert {
+    SuperChat,
+    NewMember,
+    /// Hito de meses de un miembro.
+    Milestone,
+    /// Regala membresías (la cantidad es cuántas).
+    GiftedMemberships,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Status(Status),
     Message(Message),
     Notice(String),
+    /// Miembro nuevo, hito o membresías regaladas sin comentario: se ve como aviso.
+    Membership { alert: Alert, name: String, count: u32, notice: String },
     /// Un usuario ha sido baneado: se borran sus mensajes.
     Banned(String),
     /// Error al enviar un mensaje.
@@ -520,7 +536,13 @@ pub fn parse_item(item: &Value) -> Option<Event> {
     let name = text(&author["displayName"]);
     let display = text(&snippet["displayMessage"]);
     let paid = |details: &Value| Some((text(&details["amountDisplayString"]), details["tier"].as_u64().unwrap_or(1)));
-    let message = |text: String, paid: Option<(String, u64)>| {
+    // `amountMicros` llega como texto («5000000»); por si acaso, también como número.
+    let units = |details: &Value| {
+        let micros = details["amountMicros"].as_str().and_then(|m| m.parse::<u64>().ok()).or_else(|| details["amountMicros"].as_u64());
+        micros.map_or(0, |m| u32::try_from(m / 1_000_000).unwrap_or(u32::MAX))
+    };
+    let count = |value: &Value| value.as_u64().or_else(|| value.as_str()?.parse().ok()).map_or(1, |n| n.min(u64::from(u32::MAX)) as u32);
+    let message = |text: String, paid: Option<(String, u64)>, alert: Option<(Alert, u32)>| {
         let (amount, tier) = paid.unzip();
         Event::Message(Message {
             id: self::text(&item["id"]),
@@ -528,6 +550,7 @@ pub fn parse_item(item: &Value) -> Option<Event> {
             name: name.clone(),
             text,
             amount,
+            alert,
             tier: tier.unwrap_or(0),
             owner: author["isChatOwner"].as_bool().unwrap_or(false),
             moderator: author["isChatModerator"].as_bool().unwrap_or(false),
@@ -539,24 +562,33 @@ pub fn parse_item(item: &Value) -> Option<Event> {
     match snippet["type"].as_str()? {
         "textMessageEvent" => {
             let body = snippet["textMessageDetails"]["messageText"].as_str().map(str::to_string).unwrap_or(display);
-            Some(message(body, None))
+            Some(message(body, None, None))
         }
         "superChatEvent" => {
             let details = &snippet["superChatDetails"];
-            Some(message(text(&details["userComment"]), paid(details)))
+            Some(message(text(&details["userComment"]), paid(details), Some((Alert::SuperChat, units(details)))))
         }
         "superStickerEvent" => {
             let details = &snippet["superStickerDetails"];
             let alt = text(&details["superStickerMetadata"]["altText"]);
-            Some(message(alt, paid(details)))
+            Some(message(alt, paid(details), Some((Alert::SuperChat, units(details)))))
         }
         "memberMilestoneChatEvent" => {
-            let comment = text(&snippet["memberMilestoneChatDetails"]["userComment"]);
-            if comment.is_empty() { Some(Event::Notice(format!("{name}: {display}"))) } else { Some(message(comment, None)) }
+            let details = &snippet["memberMilestoneChatDetails"];
+            let comment = text(&details["userComment"]);
+            let months = count(&details["memberMonth"]);
+            if comment.is_empty() {
+                Some(Event::Membership { alert: Alert::Milestone, name: name.clone(), count: months, notice: format!("{name}: {display}") })
+            } else {
+                Some(message(comment, None, Some((Alert::Milestone, months))))
+            }
         }
-        "newSponsorEvent" | "membershipGiftingEvent" | "giftMembershipReceivedEvent" => {
-            (!display.is_empty()).then(|| Event::Notice(format!("{name}: {display}")))
+        "newSponsorEvent" => Some(Event::Membership { alert: Alert::NewMember, name: name.clone(), count: 1, notice: format!("{name}: {display}") }),
+        "membershipGiftingEvent" => {
+            let gifts = count(&snippet["membershipGiftingDetails"]["giftMembershipsCount"]);
+            Some(Event::Membership { alert: Alert::GiftedMemberships, name: name.clone(), count: gifts, notice: format!("{name}: {display}") })
         }
+        "giftMembershipReceivedEvent" => (!display.is_empty()).then(|| Event::Notice(format!("{name}: {display}"))),
         "userBannedEvent" => {
             let banned = text(&snippet["userBannedDetails"]["bannedUserDetails"]["channelId"]);
             (!banned.is_empty()).then_some(Event::Banned(banned))
@@ -614,6 +646,22 @@ mod tests {
             "superChatDetails": { "amountDisplayString": "5,00 €", "userComment": "¡Gracias!", "tier": 3 } }, "authorDetails": author(false) });
         let Some(Event::Message(m)) = parse_item(&item) else { panic!() };
         assert_eq!((m.amount.as_deref(), m.tier, m.text.as_str()), (Some("5,00 €"), 3, "¡Gracias!"));
+        assert_eq!(m.alert, Some((Alert::SuperChat, 0)), "sin amountMicros no hay importe");
+
+        let item = json!({ "id": "m3", "snippet": { "type": "superChatEvent", "displayMessage": "",
+            "superChatDetails": { "amountDisplayString": "$20.00", "amountMicros": "20000000", "userComment": "", "tier": 4 } }, "authorDetails": author(false) });
+        let Some(Event::Message(m)) = parse_item(&item) else { panic!() };
+        assert_eq!(m.alert, Some((Alert::SuperChat, 20)));
+
+        let item = json!({ "snippet": { "type": "newSponsorEvent", "displayMessage": "Bienvenido" }, "authorDetails": author(false) });
+        assert_eq!(parse_item(&item), Some(Event::Membership { alert: Alert::NewMember, name: "midudev".into(), count: 1, notice: "midudev: Bienvenido".into() }));
+        let item = json!({ "snippet": { "type": "membershipGiftingEvent", "displayMessage": "Regaló 5",
+            "membershipGiftingDetails": { "giftMembershipsCount": 5 } }, "authorDetails": author(false) });
+        assert!(matches!(parse_item(&item), Some(Event::Membership { alert: Alert::GiftedMemberships, count: 5, .. })));
+        let item = json!({ "id": "m4", "snippet": { "type": "memberMilestoneChatEvent", "displayMessage": "",
+            "memberMilestoneChatDetails": { "memberMonth": 12, "userComment": "¡Un año!" } }, "authorDetails": author(false) });
+        let Some(Event::Message(m)) = parse_item(&item) else { panic!() };
+        assert_eq!(m.alert, Some((Alert::Milestone, 12)));
 
         let item = json!({ "snippet": { "type": "userBannedEvent", "userBannedDetails": { "bannedUserDetails": { "channelId": "UCtroll" } } },
             "authorDetails": author(true) });

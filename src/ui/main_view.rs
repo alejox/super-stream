@@ -1129,11 +1129,11 @@ impl MainView {
         let Some(action) = self.config.event_actions.iter().find(|a| a.id == id).cloned() else { return };
         let user = self.twitch.read(cx).user.as_ref().map_or_else(|| "midudev".to_string(), |u| u.display_name.clone());
         let amount = match action.event {
-            crate::config::StreamEvent::Subscription => 1,
+            crate::config::StreamEvent::Subscription | crate::config::StreamEvent::Follow => 1,
             _ => action.min.max(match action.event {
                 crate::config::StreamEvent::Bits => 100,
                 crate::config::StreamEvent::Raid => 25,
-                crate::config::StreamEvent::Gift => 5,
+                crate::config::StreamEvent::Gift | crate::config::StreamEvent::SuperChat => 5,
                 _ => 6,
             }),
         };

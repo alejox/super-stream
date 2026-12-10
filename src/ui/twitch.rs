@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 const VALIDATE_EVERY: Duration = Duration::from_secs(3600);
 /// Cada cuánto se leen los espectadores mientras se emite.
 const VIEWERS_EVERY: Duration = Duration::from_secs(20);
+/// Cada cuánto se miran los seguidores nuevos (sólo con alguna regla de «Seguidor nuevo»).
+const FOLLOWS_EVERY: Duration = Duration::from_secs(5);
 
 /// Idiomas de emisión más habituales (códigos ISO 639-1 que acepta Twitch),
 /// con su nombre en el idioma de la interfaz.
@@ -135,6 +137,8 @@ pub struct Twitch {
     pub channel_revision: u64,
     pub channel_busy: bool,
     pub channel_error: Option<String>,
+    /// Seguidores ya vistos en esta sesión (ver `api::NewFollowers`).
+    follows: api::NewFollowers,
 }
 
 impl Twitch {
@@ -162,6 +166,7 @@ impl Twitch {
             channel_revision: 0,
             channel_busy: false,
             channel_error: None,
+            follows: api::NewFollowers::default(),
         }
     }
 
@@ -250,6 +255,7 @@ impl Twitch {
         self.client = Some(client);
         self.user = Some(user);
         self.expired = false;
+        self.follows = api::NewFollowers::default();
         self.me = None;
         self.badge_info = None;
         self.badge_images.clear();
@@ -295,6 +301,62 @@ impl Twitch {
                             main.update(cx, |m, cx| m.set_viewers(Platform::Twitch, viewers, cx));
                         }
                         this.session == session
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+        // Seguidores nuevos: Twitch no los anuncia en el chat; se pregunta a la API.
+        cx.spawn(async move |this, cx| {
+            let mut warned = false;
+            loop {
+                cx.background_executor().timer(FOLLOWS_EVERY).await;
+                let request = this.update(cx, |this, cx| {
+                    if this.session != session || this.expired {
+                        return None;
+                    }
+                    let wanted = this.main.upgrade().is_some_and(|m| {
+                        m.read(cx).config.event_actions.iter().any(|a| a.enabled && a.event == crate::config::StreamEvent::Follow)
+                    });
+                    Some(this.client.clone().zip(this.user.clone()).filter(|_| wanted && !this.missing_scopes))
+                });
+                let Ok(Some(request)) = request else { break };
+                let Some((client, user)) = request else { continue };
+                let followers = match blocking(move || client.recent_followers(&user.id)).await {
+                    Ok(followers) => followers,
+                    Err(e) => {
+                        if !std::mem::replace(&mut warned, true) {
+                            log::warn!("Twitch: no se pudieron leer los seguidores: {e:#}");
+                        }
+                        continue;
+                    }
+                };
+                let alive = this
+                    .update(cx, |this, cx| {
+                        this.sync_tokens(cx);
+                        if this.session != session {
+                            return false;
+                        }
+                        let events: Vec<crate::config::StreamEventInfo> = this
+                            .follows
+                            .update(&followers)
+                            .into_iter()
+                            .map(|f| crate::config::StreamEventInfo {
+                                event: crate::config::StreamEvent::Follow,
+                                user: if f.user_name.is_empty() { f.user_login } else { f.user_name },
+                                amount: 1,
+                                message: String::new(),
+                            })
+                            .collect();
+                        if !events.is_empty()
+                            && let Some(main) = this.main.upgrade()
+                        {
+                            main.update(cx, |m, cx| events.into_iter().for_each(|e| m.stream_event(e, cx)));
+                        }
+                        true
                     })
                     .unwrap_or(false);
                 if !alive {

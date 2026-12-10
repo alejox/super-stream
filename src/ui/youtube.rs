@@ -107,6 +107,7 @@ impl YouTube {
                 name: name.into(),
                 text: text.into(),
                 amount: amount.map(str::to_string),
+                alert: None,
                 tier: 3,
                 owner: false,
                 moderator,
@@ -446,6 +447,7 @@ impl YouTube {
 
     fn on_event_batch(&mut self, events: impl IntoIterator<Item = Event>, cx: &mut Context<Self>) {
         let mut lines = Vec::new();
+        let mut stream_events = Vec::new();
         let flush = |chat: &Entity<Chat>, lines: &mut Vec<Line>, cx: &mut Context<Self>| {
             if !lines.is_empty() {
                 let batch = std::mem::take(lines);
@@ -463,8 +465,17 @@ impl YouTube {
                     self.status = status;
                 }
                 Event::Viewers(viewers) => self.set_viewers(viewers, cx),
-                Event::Message(message) => lines.push(Line::Message(to_message(message))),
+                Event::Message(message) => {
+                    if let Some((alert, amount)) = message.alert {
+                        stream_events.push(stream_event(alert, &message.name, amount, &message.text));
+                    }
+                    lines.push(Line::Message(to_message(message)))
+                }
                 Event::Notice(text) => lines.push(Line::Notice(format!("YouTube · {text}"))),
+                Event::Membership { alert, name, count, notice } => {
+                    stream_events.push(stream_event(alert, &name, count, ""));
+                    lines.push(Line::Notice(format!("YouTube · {notice}")));
+                }
                 Event::Banned(channel_id) => {
                     flush(&self.chat, &mut lines, cx);
                     self.chat.update(cx, |c, cx| {
@@ -479,6 +490,13 @@ impl YouTube {
             }
         }
         flush(&self.chat, &mut lines, cx);
+        if !stream_events.is_empty() {
+            // Puede llegar en plena actualización de `MainView`: se le pasa después.
+            let main = self.main.clone();
+            cx.defer(move |cx| {
+                main.update(cx, |m, cx| stream_events.into_iter().for_each(|e| m.stream_event(e, cx))).ok();
+            });
+        }
     }
 
     fn set_viewers(&self, viewers: Option<u64>, cx: &mut App) {
@@ -507,6 +525,18 @@ impl YouTube {
             }
         }
     }
+}
+
+/// El evento del directo de un aviso de YouTube.
+fn stream_event(alert: yt_chat::Alert, name: &str, amount: u32, text: &str) -> crate::config::StreamEventInfo {
+    use crate::config::StreamEvent;
+    let event = match alert {
+        yt_chat::Alert::SuperChat => StreamEvent::SuperChat,
+        yt_chat::Alert::NewMember => StreamEvent::Subscription,
+        yt_chat::Alert::Milestone => StreamEvent::Resubscription,
+        yt_chat::Alert::GiftedMemberships => StreamEvent::Gift,
+    };
+    crate::config::StreamEventInfo { event, user: name.to_string(), amount, message: text.trim().to_string() }
 }
 
 /// Mensaje de YouTube en el formato del chat combinado.

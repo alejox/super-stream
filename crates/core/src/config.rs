@@ -1781,26 +1781,41 @@ pub struct Config {
 /// Un evento del directo que puede disparar fuentes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StreamEvent {
+    /// Suscripción en Twitch o miembro nuevo en YouTube.
     #[default]
     Subscription,
+    /// Renovación en Twitch o hito de meses de un miembro de YouTube.
     Resubscription,
-    /// Una o varias suscripciones regaladas (un aviso por regalo).
+    /// Suscripciones o membresías regaladas (un aviso por regalo).
     Gift,
     Raid,
     Bits,
+    /// Seguidor nuevo en Twitch.
+    Follow,
+    /// Super Chat o Super Sticker de YouTube.
+    SuperChat,
 }
 
 impl StreamEvent {
-    pub const ALL: [StreamEvent; 5] =
-        [StreamEvent::Subscription, StreamEvent::Resubscription, StreamEvent::Gift, StreamEvent::Raid, StreamEvent::Bits];
+    pub const ALL: [StreamEvent; 7] = [
+        StreamEvent::Follow,
+        StreamEvent::Subscription,
+        StreamEvent::Resubscription,
+        StreamEvent::Gift,
+        StreamEvent::Raid,
+        StreamEvent::Bits,
+        StreamEvent::SuperChat,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            StreamEvent::Subscription => tr("Suscripción nueva", "New subscription"),
-            StreamEvent::Resubscription => tr("Renovación de suscripción", "Resubscription"),
-            StreamEvent::Gift => tr("Suscripciones regaladas", "Gifted subscriptions"),
+            StreamEvent::Subscription => tr("Suscripción o miembro nuevo", "New subscriber or member"),
+            StreamEvent::Resubscription => tr("Renovación o hito de miembro", "Resub or member milestone"),
+            StreamEvent::Gift => tr("Suscripciones o membresías regaladas", "Gifted subs or memberships"),
             StreamEvent::Raid => "Raid",
             StreamEvent::Bits => "Bits",
+            StreamEvent::Follow => tr("Seguidor nuevo (Twitch)", "New follower (Twitch)"),
+            StreamEvent::SuperChat => tr("Super Chat (YouTube)", "Super Chat (YouTube)"),
         }
     }
 
@@ -1811,13 +1826,16 @@ impl StreamEvent {
             StreamEvent::Gift => tr("regaladas", "gifted"),
             StreamEvent::Raid => tr("espectadores", "viewers"),
             StreamEvent::Bits => "bits",
+            StreamEvent::Follow => "",
+            StreamEvent::SuperChat => tr("de su moneda", "in its currency"),
         }
     }
 
     /// Umbrales que se ofrecen para «desde cuánto» (0: siempre).
     pub fn thresholds(self) -> &'static [u32] {
         match self {
-            StreamEvent::Subscription => &[0],
+            StreamEvent::Subscription | StreamEvent::Follow => &[0],
+            StreamEvent::SuperChat => &[0, 2, 5, 10, 20, 50, 100],
             StreamEvent::Resubscription => &[0, 3, 6, 12, 24, 36],
             StreamEvent::Gift => &[0, 5, 10, 20, 50, 100],
             StreamEvent::Raid => &[0, 5, 10, 25, 50, 100, 500],
@@ -1831,7 +1849,8 @@ impl StreamEvent {
 pub struct StreamEventInfo {
     pub event: StreamEvent,
     pub user: String,
-    /// Meses, suscripciones regaladas, espectadores del raid o bits.
+    /// Meses, suscripciones regaladas, espectadores del raid, bits o importe
+    /// del Super Chat (en unidades enteras de su moneda).
     pub amount: u32,
     pub message: String,
 }
