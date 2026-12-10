@@ -15,9 +15,13 @@
 
 use super::palette;
 use arrayvec::ArrayVec;
-use crate::engine::Engine;
+use crate::engine::{Engine, MAX_SOURCE_METERS};
 use gpui_kit::*;
 use std::time::{Duration, Instant};
+
+/// Barras (L/R): micro, sistema, máster y el audio de hasta
+/// `MAX_SOURCE_METERS` capturadoras.
+pub const BARS: usize = 6 + 2 * MAX_SOURCE_METERS;
 
 /// Suelo de los medidores (dB FS).
 pub const FLOOR_DB: f32 = -60.;
@@ -115,16 +119,19 @@ fn next_due(last: Instant, last_preview: Option<Instant>, interval: Duration, no
 
 pub struct Meters {
     engine: Engine,
-    /// Nivel mostrado (dB): micro L/R, sistema L/R, máster L/R.
-    pub db: [f32; 6],
+    /// Nivel mostrado (dB): micro L/R, sistema L/R, máster L/R y el audio de
+    /// cada capturadora L/R.
+    pub db: [f32; BARS],
+    /// Fuente cuyo audio va en cada par de barras de capturadora, y si llega señal.
+    pub sources: [Option<(u64, bool)>; MAX_SOURCE_METERS],
     pub mic_live: bool,
     pub system_live: bool,
     /// El micrófono llega recortado del dispositivo.
     pub mic_clipping: bool,
     /// Pico retenido de cada barra (dB).
-    held: [f32; 6],
+    held: [f32; BARS],
     /// Niveles del último repintado.
-    drawn: [f32; 6],
+    drawn: [f32; BARS],
     last: Instant,
     /// Último frame del preview (marca el ritmo mientras llegan).
     last_preview: Option<Instant>,
@@ -155,12 +162,13 @@ impl Meters {
         .detach();
         Self {
             engine,
-            db: [FLOOR_DB; 6],
+            db: [FLOOR_DB; BARS],
+            sources: [None; MAX_SOURCE_METERS],
             mic_live: false,
             system_live: false,
             mic_clipping: false,
-            held: [FLOOR_DB; 6],
-            drawn: [FLOOR_DB; 6],
+            held: [FLOOR_DB; BARS],
+            drawn: [FLOOR_DB; BARS],
             last: Instant::now(),
             last_preview: None,
         }
@@ -189,13 +197,32 @@ impl Meters {
         let dt = now.saturating_duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
         let raw = self.engine.levels();
-        let peaks = [raw.mic.0, raw.mic.1, raw.system.0, raw.system.1, raw.master.0, raw.master.1];
-        let mut changed = self.mic_live != raw.mic_live
+        let mut peaks = [0f32; BARS];
+        peaks[..6].copy_from_slice(&[raw.mic.0, raw.mic.1, raw.system.0, raw.system.1, raw.master.0, raw.master.1]);
+        let mut sources = [None; MAX_SOURCE_METERS];
+        for (ix, level) in raw.sources.iter().enumerate() {
+            if let Some(level) = level {
+                peaks[6 + 2 * ix] = level.peak.0;
+                peaks[7 + 2 * ix] = level.peak.1;
+                sources[ix] = Some((level.source, level.live));
+            }
+        }
+        // Una barra que pasa a otra fuente empieza de cero.
+        for ix in 0..MAX_SOURCE_METERS {
+            if sources[ix].map(|s| s.0) != self.sources[ix].map(|s| s.0) {
+                for bar in [6 + 2 * ix, 7 + 2 * ix] {
+                    (self.db[bar], self.held[bar]) = (FLOOR_DB, FLOOR_DB);
+                }
+            }
+        }
+        let mut changed = self.sources != sources
+            || self.mic_live != raw.mic_live
             || self.system_live != raw.system_live
             || self.mic_clipping != raw.mic_clipping;
         self.mic_live = raw.mic_live;
         self.system_live = raw.system_live;
         self.mic_clipping = raw.mic_clipping;
+        self.sources = sources;
         for ((shown, held), peak) in self.db.iter_mut().zip(&mut self.held).zip(peaks) {
             *held = hold(*held, to_db(peak), dt);
             *shown = follow(*shown, *held, dt);

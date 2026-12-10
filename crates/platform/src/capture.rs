@@ -748,20 +748,25 @@ impl CaptureSession {
     /// Abre `device_id` (o el predeterminado). Vídeo en NV12 (`pixel_format`); audio
     /// en PCM float32 intercalado estéreo a `audio_rate`. `request`: lienzo y modo
     /// pedido, para elegir el formato de la cámara y fijar sus fps.
+    /// `exact`: con `device_id`, sólo ese dispositivo; si no, un micro que
+    /// falta se sustituye por el predeterminado.
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         video: bool,
         request: Option<VideoRequest>,
         device_id: Option<&str>,
+        exact: bool,
         pixel_format: u32,
         audio_rate: u32,
         handler: Arc<dyn SampleHandler>,
         debug: bool,
     ) -> Option<Self> {
         autoreleasepool(|_| {
-            // Una cámara concreta: nunca otra en su lugar (se espera a que se conecte).
-            // Un micro concreto que falta: el predeterminado, para no quedarse sin audio.
+            // Una cámara (o el audio de una capturadora) concreta: nunca otra en su
+            // lugar (se espera a que se conecte). Un micro concreto que falta: el
+            // predeterminado, para no quedarse sin audio.
             let device = match device_id {
-                Some(id) if video => find_device(true, Some(id))?,
+                Some(id) if video || exact => find_device(video, Some(id))?,
                 Some(id) => find_device(false, Some(id)).or_else(|| find_device(false, None))?,
                 None => find_device(video, None)?,
             };

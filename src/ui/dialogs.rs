@@ -4,7 +4,7 @@ use super::main_view::{Devices, MainView};
 use super::{AppIcon, palette, parse_hex_color};
 use crate::config::{
     BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
-    CameraMode, CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SourceKind,
+    CameraAudio, CameraMode, CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, SourceKind,
     TwitchAlertStyle, now_ms,
 };
 use crate::engine::devices::{self, DeviceInfo, DisplayInfo, VideoFormat};
@@ -292,7 +292,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                             tr("Cámara integrada", "Built-in camera").into()
                         },
                         name: c.name.clone(),
-                        kind: SourceKind::Camera { device_id: c.id.clone(), mode: CameraMode::default() },
+                        kind: SourceKind::Camera { device_id: c.id.clone(), mode: CameraMode::default(), audio: Default::default() },
                     })
                     .collect(),
             )
@@ -321,8 +321,16 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                 .cursor_pointer()
                 .hover(|s| s.bg(palette::row_hover()))
                 .on_click(move |_, window, cx| {
-                    let choice = choice2.clone();
+                    let mut choice = choice2.clone();
                     let added = main.update(cx, |m, cx| {
+                        // Una capturadora trae su audio: se elige la entrada que se llama como ella.
+                        if capture && let SourceKind::Camera { audio, .. } = &mut choice.kind {
+                            audio.device_id = CameraAudio::matching_input(
+                                &choice.title,
+                                m.mics.iter().map(|i| (i.id.as_str(), i.name.as_str())),
+                            )
+                            .map(str::to_owned);
+                        }
                         let fit = capture || !matches!(choice.kind, SourceKind::Camera { .. });
                         let id = m.add_source(choice.name, choice.kind, cx);
                         if fit {
@@ -1412,7 +1420,7 @@ impl SourceEditor {
     fn set_camera(&mut self, id: &str, cx: &mut Context<Self>) {
         let mut changed = false;
         self.main.update(cx, |m, cx| {
-            if let Some(SourceKind::Camera { device_id, mode }) = m.source_mut(self.source_id).map(|s| &mut s.kind)
+            if let Some(SourceKind::Camera { device_id, mode, .. }) = m.source_mut(self.source_id).map(|s| &mut s.kind)
                 && device_id != id
             {
                 id.clone_into(device_id);
@@ -1427,6 +1435,102 @@ impl SourceEditor {
             self.formats_task = Some(Self::load_formats(id.to_owned(), cx));
         }
         cx.notify();
+    }
+
+    fn set_camera_audio(&mut self, device: Option<String>, cx: &mut Context<Self>) {
+        self.main.update(cx, |m, cx| {
+            if let Some(SourceKind::Camera { audio, .. }) = m.source_mut(self.source_id).map(|s| &mut s.kind)
+                && audio.device_id != device
+            {
+                audio.device_id = device;
+                m.scene_changed(cx);
+            }
+        }).ok();
+        cx.notify();
+    }
+
+    /// Entrada de audio que suena con la fuente (la de la capturadora), con su
+    /// pista en el mezclador.
+    fn camera_audio_row(&self, video_id: &str, audio: &CameraAudio, cx: &Context<Self>) -> Div {
+        let (inputs, mic) = self
+            .main
+            .upgrade()
+            .map(|m| {
+                let m = m.read(cx);
+                // El micrófono que de verdad se usa (el predeterminado si no se eligió uno).
+                let mic = m.config.audio.mic_device.clone().or_else(|| m.default_mic.as_ref().map(|d| d.id.clone()));
+                (m.mics.clone(), mic.filter(|_| m.config.audio.mic_enabled))
+            })
+            .unwrap_or_default();
+        let video_name = self.cameras.as_ref().and_then(|c| c.iter().find(|c| c.id == video_id)).map(|c| c.name.clone());
+        let suggested = video_name
+            .as_deref()
+            .and_then(|name| CameraAudio::matching_input(name, inputs.iter().map(|i| (i.id.as_str(), i.name.as_str()))))
+            .map(str::to_owned);
+        let label = match &audio.device_id {
+            None => tr("Sin audio", "No audio").to_owned(),
+            Some(id) => match inputs.iter().find(|i| &i.id == id) {
+                Some(input) => input.name.clone(),
+                None => tr("Entrada no conectada", "Input not connected").to_owned(),
+            },
+        };
+        let current = audio.device_id.clone();
+        let editor = cx.entity().downgrade();
+        let picker = {
+            let (inputs, suggested) = (inputs.clone(), suggested.clone());
+            Button::new("camera-audio")
+                .outline()
+                .small()
+                .label(label)
+                .dropdown_caret(true)
+                .dropdown_menu(move |mut menu, _, _| {
+                    let item = |label: String, device: Option<String>| {
+                        let editor = editor.clone();
+                        let checked = current == device;
+                        PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
+                            let device = device.clone();
+                            editor.update(cx, |this, cx| this.set_camera_audio(device, cx)).ok();
+                        })
+                    };
+                    menu = menu.item(item(tr("Sin audio", "No audio").to_owned(), None)).separator();
+                    for input in inputs.iter() {
+                        let label = if suggested.as_ref() == Some(&input.id) {
+                            trf!("{} (la de este dispositivo)", "{} (this device's)", input.name)
+                        } else {
+                            input.name.clone()
+                        };
+                        menu = menu.item(item(label, Some(input.id.clone())));
+                    }
+                    menu
+                })
+        };
+        let muted = cx.theme().muted_foreground;
+        // Si es la misma entrada que el micrófono del mezclador, sonaría dos veces.
+        let doubled = audio.device_id.is_some() && mic.is_some() && mic == audio.device_id;
+        let hint = if doubled {
+            tr(
+                "Es también el micrófono del mezclador: se oirá dos veces. Cambia uno de los dos.",
+                "It is also the mixer microphone: it will be heard twice. Change one of them.",
+            )
+        } else if audio.device_id.is_none() && suggested.is_some() {
+            tr(
+                "Este dispositivo tiene audio: elígelo para que suene con la fuente.",
+                "This device has audio: pick it so it plays with the source.",
+            )
+        } else {
+            tr(
+                "Suena mientras la fuente está en pantalla, con su propia pista en el mezclador.",
+                "Plays while the source is on screen, with its own track in the mixer.",
+            )
+        };
+        row(
+            "Audio",
+            v_flex()
+                .gap_1()
+                .child(h_flex().debug_selector(|| "camera-audio".into()).child(picker))
+                .child(div().text_xs().text_color(if doubled { palette::warn() } else { muted }).child(hint)),
+            cx,
+        )
     }
 
     /// Lee en segundo plano las resoluciones y fps del dispositivo `id`.
@@ -2004,9 +2108,16 @@ impl Render for SourceEditor {
         };
         let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
         let device_row = match kind {
-            Some(SourceKind::Camera { device_id, mode }) => {
+            Some(SourceKind::Camera { device_id, mode, audio }) => {
                 let [resolution, fps] = self.camera_mode_rows(device_id, *mode, cx);
-                Some(v_flex().gap_3().child(self.camera_row(device_id, cx)).child(resolution).child(fps))
+                Some(
+                    v_flex()
+                        .gap_3()
+                        .child(self.camera_row(device_id, cx))
+                        .child(resolution)
+                        .child(fps)
+                        .child(self.camera_audio_row(device_id, audio, cx)),
+                )
             }
             Some(SourceKind::Display { display_id, show_cursor, uuid }) => {
                 Some(self.screen_row(*display_id, uuid.as_deref(), *show_cursor, cx))

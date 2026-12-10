@@ -724,7 +724,7 @@ impl Importer<'_> {
                     fps,
                 };
                 let opacity = self.opacity(source);
-                visual(SourceKind::Camera { device_id, mode }, Some(native), (1.0, 1.0), opacity)
+                visual(SourceKind::Camera { device_id, mode, audio: Default::default() }, Some(native), (1.0, 1.0), opacity)
             }
             "image_source" => {
                 let path = s["file"].as_str().unwrap_or("").to_string();
@@ -1413,7 +1413,7 @@ mod tests {
         assert_eq!(screen.rect(), (0.0, 0.0, 1920.0, 1080.0));
         let cam = &pantalla.sources[2];
         let preset = CameraMode { resolution: Some((3840, 2160)), fps: None };
-        assert_eq!(cam.kind, SourceKind::Camera { device_id: "0xcam".into(), mode: preset }, "el preset de OBS se conserva");
+        assert_eq!(cam.kind, SourceKind::Camera { device_id: "0xcam".into(), mode: preset, audio: Default::default() }, "el preset de OBS se conserva");
         assert_eq!(cam.crop, Crop { left: 740.0, top: 0.0, right: 1472.0, bottom: 0.0 });
         assert_eq!(cam.rect(), (1461.0, 471.0, 459.0, 609.0));
 

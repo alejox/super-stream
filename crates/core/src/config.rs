@@ -856,6 +856,54 @@ impl CameraMode {
     }
 }
 
+/// Audio de una capturadora (o de una cámara con micrófono): la entrada de
+/// audio que suena con la fuente, con su propio volumen en el mezclador, como el
+/// audio del «Dispositivo de captura de vídeo» de OBS. Sólo suena mientras la
+/// fuente está en el programa.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraAudio {
+    /// uniqueID de la entrada de audio; `None`: la fuente no lleva audio.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// Ganancia lineal (1 = 0 dB), como la del micrófono.
+    pub volume: f32,
+    pub muted: bool,
+}
+
+impl Default for CameraAudio {
+    fn default() -> Self {
+        Self { device_id: None, volume: 1.0, muted: false }
+    }
+}
+
+impl CameraAudio {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Entrada de audio que acompaña a un dispositivo de vídeo: la que se llama
+    /// igual (o contiene el nombre, p. ej. «Cam Link 4K» y «Cam Link 4K Audio»).
+    /// `inputs`: (uniqueID, nombre) de las entradas de audio.
+    pub fn matching_input<'a>(video_name: &str, inputs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<&'a str> {
+        let video = video_name.trim().to_lowercase();
+        if video.is_empty() {
+            return None;
+        }
+        let mut contained = None;
+        for (id, name) in inputs {
+            let name = name.trim().to_lowercase();
+            if name == video {
+                return Some(id);
+            }
+            if contained.is_none() && !name.is_empty() && (name.contains(&video) || video.contains(&name)) {
+                contained = Some(id);
+            }
+        }
+        contained
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SourceKind {
     Display {
@@ -874,6 +922,9 @@ pub enum SourceKind {
         /// encajan con el lienzo.
         #[serde(default, skip_serializing_if = "CameraMode::is_auto")]
         mode: CameraMode,
+        /// Audio que suena con la fuente (el de la capturadora).
+        #[serde(default, skip_serializing_if = "CameraAudio::is_default")]
+        audio: CameraAudio,
     },
     Image { path: String },
     /// Archivo de vídeo; su audio entra en la mezcla salvo que esté silenciado.
@@ -2293,7 +2344,7 @@ mod tests {
 
     #[test]
     fn set_crop_without_native_size_only_stores_it() {
-        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new(), mode: CameraMode::default() }, (1920, 1080));
+        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new(), mode: CameraMode::default(), audio: Default::default() }, (1920, 1080));
         let rect = source.rect();
         source.set_crop(Crop { left: 10.6, top: -3.0, ..Crop::default() }, None);
         assert_eq!(source.rect(), rect);
@@ -2371,7 +2422,7 @@ mod canvas_tests {
 
     #[test]
     fn layouts_are_per_canvas() {
-        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new(), mode: CameraMode::default() }, (1920, 1080));
+        let mut source = Source::new("Cámara", SourceKind::Camera { device_id: String::new(), mode: CameraMode::default(), audio: Default::default() }, (1920, 1080));
         let main = source.layout(Canvas::Main);
         assert_eq!(source.layout(Canvas::Vertical), main, "sin posición vertical se usa la principal");
 
@@ -2400,7 +2451,7 @@ mod canvas_tests {
         assert_eq!((layout.x, layout.y, layout.w, layout.h), (540.0, 960.0, 540.0, 304.0));
 
         // Las fuentes nuevas llevan su posición por defecto en cada lienzo.
-        let camera = config.new_source("Cámara", SourceKind::Camera { device_id: String::new(), mode: CameraMode::default() });
+        let camera = config.new_source("Cámara", SourceKind::Camera { device_id: String::new(), mode: CameraMode::default(), audio: Default::default() });
         assert_eq!(camera.rect(), Source::new("", camera.kind.clone(), (1920, 1080)).rect());
         let vertical = camera.layout(Canvas::Vertical);
         assert!(vertical.x + vertical.w <= 1080.0 && vertical.y + vertical.h <= 1920.0);
@@ -2452,14 +2503,34 @@ mod canvas_tests {
     #[test]
     fn camera_mode_is_optional_and_round_trips() {
         let old: SourceKind = serde_json::from_str(r#"{"Camera":{"device_id":"cam"}}"#).unwrap();
-        assert_eq!(old, SourceKind::Camera { device_id: "cam".into(), mode: CameraMode::default() });
+        assert_eq!(old, SourceKind::Camera { device_id: "cam".into(), mode: CameraMode::default(), audio: Default::default() });
         assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"Camera":{"device_id":"cam"}}"#, "el modo automático no se guarda");
-        let custom = SourceKind::Camera { device_id: "cap".into(), mode: CameraMode { resolution: Some((1920, 1080)), fps: Some(59.94) } };
+        let custom = SourceKind::Camera { device_id: "cap".into(), mode: CameraMode { resolution: Some((1920, 1080)), fps: Some(59.94) }, audio: Default::default() };
         let json = serde_json::to_string(&custom).unwrap();
         assert_eq!(serde_json::from_str::<SourceKind>(&json).unwrap(), custom);
         assert_eq!(CameraMode::fps_label(59.94), "59.94");
         assert_eq!(CameraMode::fps_label(60.0), "60");
         assert_eq!(CameraMode::millifps(29.97), 29_970);
+    }
+
+    #[test]
+    fn camera_audio_round_trips_and_finds_the_card_input() {
+        let with_audio = SourceKind::Camera {
+            device_id: "cap".into(),
+            mode: CameraMode::default(),
+            audio: CameraAudio { device_id: Some("cap-audio".into()), volume: 0.5, muted: true },
+        };
+        let json = serde_json::to_string(&with_audio).unwrap();
+        assert_eq!(serde_json::from_str::<SourceKind>(&json).unwrap(), with_audio);
+        let partial: SourceKind = serde_json::from_str(r#"{"Camera":{"device_id":"c","audio":{"device_id":"a"}}}"#).unwrap();
+        let SourceKind::Camera { audio, .. } = partial else { panic!() };
+        assert_eq!((audio.device_id.as_deref(), audio.volume, audio.muted), (Some("a"), 1.0, false));
+
+        let inputs = [("mic", "MacBook Pro Microphone"), ("link", "Cam Link 4K Audio"), ("exact", "cam link 4k")];
+        assert_eq!(CameraAudio::matching_input("Cam Link 4K", inputs), Some("exact"), "el nombre exacto gana");
+        assert_eq!(CameraAudio::matching_input("Cam Link 4K", inputs[..2].iter().copied()), Some("link"));
+        assert_eq!(CameraAudio::matching_input("FaceTime HD Camera", inputs), None);
+        assert_eq!(CameraAudio::matching_input("", inputs), None);
     }
 
     #[test]

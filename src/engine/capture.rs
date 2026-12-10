@@ -56,7 +56,7 @@ impl CaptureKey {
                 Some(CaptureKey::Display { display: DisplayRef::of(*display_id, uuid.as_deref()), cursor: *show_cursor })
             }
             SourceKind::Window { window_id, .. } => Some(CaptureKey::Window(*window_id)),
-            SourceKind::Camera { device_id, mode } => Some(CaptureKey::Camera {
+            SourceKind::Camera { device_id, mode, .. } => Some(CaptureKey::Camera {
                 device: device_id.clone(),
                 resolution: mode.resolution,
                 millifps: mode.fps.map(crate::config::CameraMode::millifps),

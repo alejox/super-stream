@@ -14,7 +14,7 @@ pub mod sys;
 pub mod video_encoder;
 pub mod voice;
 
-pub use self::core::{DestStats, Engine, FrameHealth, Stats};
+pub use self::core::{DestStats, Engine, FrameHealth, MAX_SOURCE_METERS, Stats};
 pub use self::output::DestState;
 
 use self::audio::AudioInput;

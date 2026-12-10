@@ -20,7 +20,7 @@ use super::{
 };
 use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scene9};
 use crate::config::{
-    Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, MouseAction, MouseBinding, Platform,
+    CameraAudio, Canvas, Config, Countdown, CountdownState, CountdownStyle, Crop, Destination, MouseAction, MouseBinding, Platform,
     Rect, Scene, Source,
     FRAME_RATES, SourceKind, TRANSITION_DURATIONS, TransitionKind, now_ms,
 };
@@ -155,6 +155,8 @@ pub struct MainView {
     pub(super) enumerating_devices: bool,
     mic_slider: Entity<SliderState>,
     system_slider: Entity<SliderState>,
+    /// Volumen del audio de cada capturadora en el mezclador (por fuente).
+    source_sliders: HashMap<u64, (Entity<SliderState>, Subscription)>,
     history: History,
     /// Pantallas conectadas en la última comprobación (`sync_displays`).
     displays_seen: Vec<u32>,
@@ -287,6 +289,7 @@ impl MainView {
             enumerating_devices: false,
             mic_slider,
             system_slider,
+            source_sliders: HashMap::new(),
             history,
             displays_seen: Vec::new(),
             clipboard: None,
@@ -311,7 +314,71 @@ impl MainView {
         };
         this.engine.set_preview_canvases(this.shown_canvases());
         this.apply_mouse_buttons(cx);
+        this.sync_source_sliders(cx);
         this
+    }
+
+    /// Audio de capturadora de la fuente `id`, en la escena que sea.
+    fn camera_audio_mut(&mut self, id: u64) -> Option<&mut CameraAudio> {
+        self.config.scenes.iter_mut().flat_map(|s| s.sources.iter_mut()).find(|s| s.id == id).and_then(|s| match &mut s.kind {
+            SourceKind::Camera { audio, .. } => Some(audio),
+            _ => None,
+        })
+    }
+
+    /// Nombre y audio de la capturadora `id` (para su pista del mezclador).
+    pub fn camera_audio(&self, id: u64) -> Option<(&str, &CameraAudio)> {
+        self.config.scenes.iter().flat_map(|s| s.sources.iter()).find(|s| s.id == id).and_then(|s| match &s.kind {
+            SourceKind::Camera { audio, .. } => Some((s.name.as_str(), audio)),
+            _ => None,
+        })
+    }
+
+    /// Un control de volumen por cada fuente con audio de capturadora.
+    fn sync_source_sliders(&mut self, cx: &mut Context<Self>) {
+        let wanted: Vec<(u64, f32)> = self
+            .config
+            .scenes
+            .iter()
+            .flat_map(|s| s.sources.iter())
+            .filter_map(|s| match &s.kind {
+                SourceKind::Camera { audio, .. } if audio.device_id.is_some() => Some((s.id, audio.volume)),
+                _ => None,
+            })
+            .collect();
+        self.source_sliders.retain(|id, _| wanted.iter().any(|(w, _)| w == id));
+        for (id, volume) in wanted {
+            if self.source_sliders.contains_key(&id) {
+                continue;
+            }
+            let slider = cx.new(|_| SliderState::new().min(0.).max(1.5).step(0.01).default_value(volume));
+            let sub = cx.subscribe(&slider, move |this: &mut Self, _, ev: &SliderEvent, cx| {
+                let (value, released) = match ev {
+                    SliderEvent::Change(v) => (v.start(), false),
+                    SliderEvent::Release(v) => (v.start(), true),
+                };
+                let Some(audio) = this.camera_audio_mut(id) else { return };
+                audio.volume = value;
+                let muted = audio.muted;
+                this.engine.set_source_audio(id, value, muted);
+                if released {
+                    this.scene_changed(cx);
+                } else {
+                    this.dirty = true;
+                    this.audio_signal.update(cx, |_, cx| cx.notify());
+                }
+            });
+            self.source_sliders.insert(id, (slider, sub));
+        }
+    }
+
+    /// Silencia o no el audio de la capturadora `id`.
+    pub fn toggle_source_audio(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(audio) = self.camera_audio_mut(id) else { return };
+        audio.muted = !audio.muted;
+        let (volume, muted) = (audio.volume, audio.muted);
+        self.engine.set_source_audio(id, volume, muted);
+        self.scene_changed(cx);
     }
 
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
@@ -632,6 +699,7 @@ impl MainView {
         self.history.record(&self.config.scenes, self.config.active_scene, true);
         self.engine.set_scenes(&self.config.scenes);
         self.engine.set_scene(self.config.active_scene());
+        self.sync_source_sliders(cx);
         self.dirty = true;
         cx.notify();
     }
@@ -1767,7 +1835,7 @@ impl Shell {
 
     /// Dónde se pintan las barras de los vúmetros.
     #[cfg(test)]
-    pub fn meter_slots(&self) -> [Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6] {
+    pub fn meter_slots(&self) -> [Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS] {
         *self.meter_slots.borrow()
     }
 
@@ -1875,13 +1943,17 @@ impl Render for Shell {
                     // El nivel de los vúmetros, encima de sus pistas (ver `MeterSlots`).
                     .child({
                         let slots = self.meter_slots.clone();
-                        let db = self.meters.read(cx).db;
-                        let audio = &main.read(cx).config.audio;
-                        let active = [
-                            audio.mic_enabled && !audio.mic_muted,
-                            audio.system_enabled && !audio.system_muted,
-                            true,
-                        ];
+                        let meters = self.meters.read(cx);
+                        let db = meters.db;
+                        let m = main.read(cx);
+                        let audio = &m.config.audio;
+                        let mut active = [None; meters::BARS / 2];
+                        active[0] = Some(audio.mic_enabled && !audio.mic_muted);
+                        active[1] = Some(audio.system_enabled && !audio.system_muted);
+                        active[2] = Some(true);
+                        for (ix, source) in meters.sources.iter().enumerate() {
+                            active[3 + ix] = source.and_then(|(id, _)| m.camera_audio(id)).map(|(_, a)| !a.muted);
+                        }
                         let gray = cx.theme().border;
                         canvas(
                             |_, _, _| {},
@@ -2578,7 +2650,7 @@ struct Dock {
     meter_slots: MeterSlots,
     /// Señal en el micrófono y en el audio del sistema, y si el micro llega
     /// saturado, al último repintado.
-    live: (bool, bool, bool),
+    live: MixerLive,
     /// ⌘ pulsado: las escenas muestran su atajo (⌘1…⌘9).
     scene_hints: bool,
     /// Botón de emisión: cuánto lleva pulsado (ver `Hold`).
@@ -2717,7 +2789,11 @@ impl Hold {
 /// modos). Así los vúmetros (~60 Hz) no reconstruyen el panel: GPUI repinta
 /// una vista cacheada si cambia cualquiera de sus descendientes, y entonces
 /// rehace también todas las que contiene.
-type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6]>>;
+/// Lo que el mezclador muestra de los vúmetros: señal del micro y del sistema,
+/// saturación del micro y qué capturadoras tienen pista (y si llega señal).
+type MixerLive = (bool, bool, bool, [Option<(u64, bool)>; crate::engine::MAX_SOURCE_METERS]);
+
+type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS]>>;
 
 /// Barra de estado: vista cacheada propia, que se repinta cada segundo (CPU,
 /// memoria, fps) sin reconstruir el resto de la ventana.
@@ -2784,7 +2860,7 @@ impl Dock {
             // De los vúmetros, el mezclador sólo muestra si hay señal; el nivel lo pinta `Shell`.
             cx.observe(&meters, |this: &mut Self, meters, cx| {
                 let m = meters.read(cx);
-                let live = (m.mic_live, m.system_live, m.mic_clipping);
+                let live = (m.mic_live, m.system_live, m.mic_clipping, m.sources);
                 if live != this.live {
                     this.live = live;
                     this.notify_panel(DockPanel::Mixer, cx);
@@ -2808,7 +2884,7 @@ impl Dock {
             panels,
             meters,
             meter_slots,
-            live: (false, false, false),
+            live: (false, false, false, [None; crate::engine::MAX_SOURCE_METERS]),
             scene_hints: false,
             hold: Hold::Idle,
             hold_hint: false,
@@ -3431,6 +3507,52 @@ impl Dock {
         v_flex().gap(px(3.)).child(bar(slot)).child(bar(slot + 1))
     }
 
+    /// Pista del mezclador con el audio de una capturadora: nombre de la fuente,
+    /// vúmetro, silencio y volumen, como en OBS.
+    fn source_channel(&self, m: &MainView, id: u64, live: bool, slot: usize, cx: &App) -> Div {
+        let theme = cx.theme();
+        let (name, audio) = m.camera_audio(id).map(|(n, a)| (n.to_owned(), a.clone())).unwrap_or_default();
+        let db = if audio.volume <= 0.001 { "-∞ dB".to_string() } else { format!("{:+.1} dB", 20. * audio.volume.log10()) };
+        let weak = self.main.downgrade();
+        v_flex()
+            .gap_1p5()
+            .px_3()
+            .py_2()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(AppIcon::CaptureCard.icon().size_3p5().text_color(theme.muted_foreground))
+                            .child(div().text_sm().truncate().child(name))
+                            .when(!live, |el| {
+                                el.child(div().text_xs().text_color(theme.muted_foreground).child(tr("sin señal", "no signal")))
+                            }),
+                    )
+                    .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(db)),
+            )
+            .child(self.meter(slot, !audio.muted, cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(("mute-source", id as usize))
+                            .ghost()
+                            .xsmall()
+                            .icon(if audio.muted { AppIcon::VolumeOff.icon() } else { AppIcon::Volume.icon() })
+                            .when(audio.muted, |b| b.text_color(palette::live()))
+                            .tooltip(if audio.muted { tr("Activar sonido", "Unmute") } else { tr("Silenciar", "Mute") })
+                            .on_click(move |_, _, cx| {
+                                weak.update(cx, |m, cx| m.toggle_source_audio(id, cx)).ok();
+                            }),
+                    )
+                    .children(m.source_sliders.get(&id).map(|(slider, _)| div().flex_1().child(Slider::new(slider)))),
+            )
+    }
+
     /// Selector del micrófono del mezclador. Los dispositivos se vuelven a listar al
     /// abrirlo, así aparece lo que se acabe de enchufar.
     fn mic_device_menu(&self, m: &MainView) -> impl IntoElement {
@@ -3606,6 +3728,14 @@ impl Dock {
                 |m| m.config.audio.system_muted = !m.config.audio.system_muted,
                 |m| m.config.audio.system_enabled = true,
             ))
+            .children(meters.sources.iter().enumerate().filter_map(|(ix, source)| {
+                let (id, live) = (*source)?;
+                Some(
+                    v_flex()
+                        .child(div().h(px(1.)).mx_3().bg(theme.border))
+                        .child(self.source_channel(m, id, live, 6 + 2 * ix, cx)),
+                )
+            }))
             .child(div().h(px(1.)).mx_3().bg(theme.border))
             .child(
                 v_flex()
@@ -4201,8 +4331,15 @@ impl Render for Dock {
 
 /// Pinta el nivel de cada vúmetro sobre su pista (ver `MeterSlots`), igual que
 /// lo haría el panel: la escala de color hasta el nivel si el canal está
-/// activo y una barra gris si no. `active`: micro, sistema y máster.
-fn paint_meter_levels(window: &mut Window, slots: &[Option<(Bounds<Pixels>, Bounds<Pixels>)>; 6], db: [f32; 6], active: [bool; 3], gray: Hsla) {
+/// activo y una barra gris si no. `active`: micro, sistema, máster y el audio de
+/// cada capturadora (`None`: esa pista no está en el mezclador y no se pinta).
+fn paint_meter_levels(
+    window: &mut Window,
+    slots: &[Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS],
+    db: [f32; meters::BARS],
+    active: [Option<bool>; meters::BARS / 2],
+    gray: Hsla,
+) {
     // `rounded_full`: radio de la mitad del lado menor.
     let quad = |bounds: Bounds<Pixels>, background: Background, left: bool, right: bool| {
         let r = bounds.size.width.min(bounds.size.height) / 2.;
@@ -4211,11 +4348,12 @@ fn paint_meter_levels(window: &mut Window, slots: &[Option<(Bounds<Pixels>, Boun
     };
     for (ix, slot) in slots.iter().enumerate() {
         let Some((track, visible)) = *slot else { continue };
+        let Some(active) = active[ix / 2] else { continue };
         let width = f32::from(track.size.width);
         // La pista recorta su contenido (`overflow_hidden`), igual que la zona visible del panel.
         let mask = ContentMask { bounds: track.intersect(&visible) };
         window.with_content_mask(Some(mask), |window| {
-            if !active[ix / 2] {
+            if !active {
                 let w = width * meters::fraction(db[ix]);
                 if w > 0. {
                     let bounds = Bounds { origin: track.origin, size: size(px(w), track.size.height) };

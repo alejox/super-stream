@@ -441,7 +441,7 @@ impl Engine {
                     None => Ok(Live::Unsupported(SourceSupport::Missing)),
                 }
             }
-            SourceKind::Camera { device_id, mode } => {
+            SourceKind::Camera { device_id, mode, .. } => {
                 let latest = Latest::new(&self.device);
                 CameraCapture::start(device_id, mode.resolution.unwrap_or((1280, 720)), latest.clone())
                     .map(|camera| Live::Camera { _camera: camera, latest })

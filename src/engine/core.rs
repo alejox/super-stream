@@ -5,7 +5,7 @@
 //! su codificador y su reparto a destinos; el audio se codifica una sola vez y
 //! va a todos (salvo a los que lo piden a otra frecuencia).
 
-use super::audio::{Mixer, SAMPLE_RATE};
+use super::audio::{AudioInput, Mixer, SAMPLE_RATE};
 use super::capture::{CaptureKey, FrameSlot, MaskedSlot};
 use super::compositor::{Compositor, MetalResources, SourceFrame, Target};
 use super::enhanced::{EnhancedState, Interleaver};
@@ -18,7 +18,7 @@ use super::segment::Segmenter;
 use super::sys::PixelBuffer;
 use super::video_encoder::{FrameTick, KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::config::{
-    AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, H264Profile, RateControl, Scene, Source,
+    AudioSettings, CameraAudio, Canvas, Config, CountdownState, Destination, EncoderKind, H264Profile, RateControl, Scene, Source,
     SourceKind, TransitionKind, TransitionSettings, VideoSettings,
 };
 use crate::i18n::tr;
@@ -214,6 +214,27 @@ type CaptureSlots = HashMap<CaptureKey, CaptureSlot>;
 /// Sesión de una captura que se está reabriendo (ver `Inner::reopen_capture`).
 struct Reopening;
 
+/// Audio de una capturadora: la entrada de audio que acompaña a una fuente de
+/// cámara mientras se ve. Una por dispositivo, aunque varias fuentes lo usen.
+struct SourceAudio {
+    device: String,
+    /// Fuente que manda en el volumen (la primera que lo usa).
+    source: u64,
+    input: Arc<AudioInput>,
+    session: Arc<super::devices::AvCapture>,
+}
+
+/// Vúmetros de audio de fuentes que se informan a la UI.
+pub const MAX_SOURCE_METERS: usize = 4;
+
+/// Nivel del audio de una fuente (capturadora).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SourceLevel {
+    pub source: u64,
+    pub peak: (f32, f32),
+    pub live: bool,
+}
+
 struct CaptureEntry {
     slot: Arc<FrameSlot>,
     /// Sólo en vídeos: silencio y bucle, que se ajustan sin reiniciar.
@@ -246,6 +267,8 @@ pub struct Levels {
     pub mic: (f32, f32),
     pub system: (f32, f32),
     pub master: (f32, f32),
+    /// Audio de las capturadoras que se ven, en orden de la escena.
+    pub sources: [Option<SourceLevel>; MAX_SOURCE_METERS],
     pub mic_live: bool,
     pub system_live: bool,
     /// El micrófono llega recortado del dispositivo (ver `AudioInput::clipping`).
@@ -317,6 +340,8 @@ struct Inner {
     /// Alguien usa los frames (preview visible, emisión o grabación).
     consuming: Arc<AtomicBool>,
     captures: Mutex<HashMap<CaptureKey, CaptureEntry>>,
+    /// Audio de las capturadoras que se ven (ver `SourceAudio`).
+    source_audio: Mutex<Vec<SourceAudio>>,
     /// Pantallas, ventanas y cámaras visibles en las demás escenas. En directo
     /// (o grabando) siguen abiertas: al cambiar de escena ya tienen imagen.
     standby: Mutex<Vec<CaptureKey>>,
@@ -501,10 +526,49 @@ impl Inner {
             control.audio.set_muted(muted);
             control.looping.store(looping, Ordering::Relaxed);
         }
+        self.sync_source_audio(&sources);
         // El render lee una instantánea inmutable, incluso mientras se abre una captura nueva.
         *self.capture_slots.lock() = Arc::new(captures.iter().map(|(key, entry)| {
             (key.clone(), CaptureSlot { raw: entry.slot.clone(), mask: entry.segmenter.as_ref().map(|s| s.output.clone()) })
         }).collect());
+    }
+
+    /// Abre el audio de las capturadoras que se ven y cierra el de las demás. Con
+    /// varias fuentes en el mismo dispositivo suena una vez, con el volumen de la primera.
+    fn sync_source_audio(&self, sources: &[&Source]) {
+        let mut wanted: Vec<(&str, u64, &CameraAudio)> = Vec::new();
+        for source in sources {
+            if let SourceKind::Camera { audio, .. } = &source.kind
+                && let Some(device) = audio.device_id.as_deref()
+                && !wanted.iter().any(|(d, ..)| *d == device)
+            {
+                wanted.push((device, source.id, audio));
+            }
+        }
+        let mut running = self.source_audio.lock();
+        let (keep, stale): (Vec<SourceAudio>, Vec<SourceAudio>) =
+            std::mem::take(&mut *running).into_iter().partition(|a| wanted.iter().any(|(d, ..)| *d == a.device));
+        *running = keep;
+        if !stale.is_empty() {
+            // Cerrar una sesión de AVFoundation bloquea un rato.
+            platform::process::spawn_detached("superstream-close-audio", move || drop(stale));
+        }
+        for (device, source, audio) in wanted {
+            let index = match running.iter().position(|a| a.device == device) {
+                Some(index) => index,
+                None => {
+                    let input = Arc::new(AudioInput::default());
+                    self.mixer.add_input(&input);
+                    let session = Arc::new(super::devices::AvCapture::device_audio(device, input.clone()));
+                    running.push(SourceAudio { device: device.to_owned(), source, input, session });
+                    running.len() - 1
+                }
+            };
+            let entry = &mut running[index];
+            entry.source = source;
+            entry.input.set_volume(audio.volume);
+            entry.input.set_muted(audio.muted);
+        }
     }
 
     /// Progreso de la transición en curso. Si acaba de terminar, la quita y
@@ -550,6 +614,7 @@ impl Engine {
             native_sizes: Mutex::new(HashMap::new()),
             chat_rects: Mutex::default(),
             mixer: Mixer::start(),
+            source_audio: Mutex::new(Vec::new()),
             pipeline_init: Mutex::new(()),
             session: Mutex::new(None),
             render_session: Mutex::new(None),
@@ -812,6 +877,19 @@ impl Engine {
                 log::info!("Reabriendo la cámara ({key:?})");
                 self.inner.reopen_capture(&key);
             }
+        }
+        // El audio de las capturadoras: al volver a conectarse, o si deja de llegar.
+        let mut closed = Vec::new();
+        for audio in self.inner.source_audio.lock().iter_mut() {
+            if audio.session.needs_restart(false) {
+                log::info!("Reabriendo el audio de la capturadora ({})", audio.device);
+                audio.input.clear();
+                let fresh = Arc::new(AvCapture::device_audio(&audio.device, audio.input.clone()));
+                closed.push(std::mem::replace(&mut audio.session, fresh));
+            }
+        }
+        if !closed.is_empty() {
+            platform::process::spawn_detached("superstream-close-audio", move || drop(closed));
         }
     }
 
@@ -1336,6 +1414,22 @@ impl Engine {
             mic_live: mixer.mic.is_live(),
             system_live: mixer.system.is_live(),
             mic_clipping: mixer.mic.clipping(),
+            sources: {
+                let mut sources = [None; MAX_SOURCE_METERS];
+                for (slot, audio) in sources.iter_mut().zip(self.inner.source_audio.lock().iter()) {
+                    *slot = Some(SourceLevel { source: audio.source, peak: audio.input.take_peak(), live: audio.input.is_live() });
+                }
+                sources
+            },
+        }
+    }
+
+    /// Volumen del audio de una fuente mientras se arrastra su control (sin
+    /// esperar a la escena siguiente).
+    pub fn set_source_audio(&self, source: u64, volume: f32, muted: bool) {
+        for audio in self.inner.source_audio.lock().iter().filter(|a| a.source == source) {
+            audio.input.set_volume(volume);
+            audio.input.set_muted(muted);
         }
     }
 
@@ -1425,6 +1519,7 @@ impl Engine {
         self.inner.running.store(false, Ordering::Relaxed);
         self.inner.mixer.shutdown();
         self.inner.captures.lock().clear();
+        self.inner.source_audio.lock().clear();
         *self.inner.capture_slots.lock() = Arc::default();
         *self.inner.audio_sessions.lock() = AudioSessions::default();
     }

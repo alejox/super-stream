@@ -703,6 +703,8 @@ pub struct AvCapture {
     /// uniqueID pedido; None = predeterminado del sistema.
     wanted: Option<String>,
     video: bool,
+    /// Sólo el dispositivo pedido, nunca el predeterminado en su lugar.
+    exact: bool,
 }
 
 impl AvCapture {
@@ -710,15 +712,22 @@ impl AvCapture {
     /// `request`: lienzo y modo pedido (ver `platform::capture::CaptureSession::build`).
     pub fn camera(device_id: &str, slot: Arc<FrameSlot>, request: VideoRequest, active: Arc<AtomicBool>) -> Self {
         let device = Some(device_id.to_string()).filter(|s| !s.is_empty());
-        Self::start(true, Some(request), device, Some(slot), None, Some(active))
+        Self::start(true, true, Some(request), device, Some(slot), None, Some(active))
     }
 
     pub fn microphone(device_id: Option<&str>, input: Arc<AudioInput>) -> Self {
-        Self::start(false, None, device_id.map(str::to_string), None, Some(input), None)
+        Self::start(false, false, None, device_id.map(str::to_string), None, Some(input), None)
+    }
+
+    /// Audio de una capturadora: sólo esa entrada (si falta, silencio hasta que
+    /// se conecte; nunca el micro del Mac en su lugar).
+    pub fn device_audio(device_id: &str, input: Arc<AudioInput>) -> Self {
+        Self::start(false, true, None, Some(device_id.to_owned()), None, Some(input), None)
     }
 
     fn start(
         video: bool,
+        exact: bool,
         canvas: Option<VideoRequest>,
         device_id: Option<String>,
         slot: Option<Arc<FrameSlot>>,
@@ -759,6 +768,7 @@ impl AvCapture {
                         video,
                         canvas,
                         device_id.as_deref(),
+                        exact,
                         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                         SAMPLE_RATE,
                         sink,
@@ -821,7 +831,7 @@ impl AvCapture {
                 }
             });
         });
-        Self { running, cancelled, seen, settled, paused, switching, wanted, video }
+        Self { running, cancelled, seen, settled, paused, switching, wanted, video, exact }
     }
 
     /// Hay que reabrir la captura: no se pudo abrir y ya hay un dispositivo,
@@ -839,7 +849,7 @@ impl AvCapture {
             let settled = self.settled.load(Ordering::Relaxed);
             let wanted = platform::capture::connected_device_id(self.video, self.wanted.as_deref()).is_some();
             // Sin la cámara elegida no se abre otra: sólo cuenta que vuelva la suya.
-            let fallback = !(self.video && self.wanted.is_some())
+            let fallback = !(self.exact && self.wanted.is_some())
                 && platform::capture::connected_device_id(self.video, None).is_some();
             return settled != 0 && now.saturating_sub(settled) >= REOPEN_AFTER.as_nanos() as u64 && (wanted || fallback);
         };

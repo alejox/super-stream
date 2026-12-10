@@ -319,7 +319,9 @@ fn meter_levels_are_painted_over_their_tracks(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, test_config());
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     let slots = shell.read_with(cx, |shell, _| shell.meter_slots());
-    let tracks: Vec<_> = slots.iter().map(|slot| slot.expect("cada barra anota su posición").0).collect();
+    // Micro, sistema y máster; sin capturadoras con audio, sus barras no se usan.
+    let tracks: Vec<_> = slots[..6].iter().map(|slot| slot.expect("cada barra anota su posición").0).collect();
+    assert!(slots[6..].iter().all(Option::is_none));
     for track in &tracks {
         assert_eq!(f32::from(track.size.height), 4., "{track:?}");
         assert!(f32::from(track.size.width) > 100., "{track:?}");
@@ -334,7 +336,7 @@ fn meter_levels_are_painted_over_their_tracks(cx: &mut TestAppContext) {
     let meters = shell.read_with(cx, |shell, _| shell.dock_meters());
     let before = shell.read_with(cx, |shell, cx| shell.dock_renders(cx));
     meters.update(cx, |m, cx| {
-        m.db = [-6., -3., -30., -12., 0., -60.];
+        m.db[..6].copy_from_slice(&[-6., -3., -30., -12., 0., -60.]);
         cx.notify();
     });
     cx.update_window(handle, |_, window, cx| {

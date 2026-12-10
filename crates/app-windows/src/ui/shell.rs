@@ -493,7 +493,7 @@ impl Shell {
                 }
                 for c in ::platform::camera::cameras() {
                     let weak = weak.clone();
-                    let kind = SourceKind::Camera { device_id: c.id.clone(), mode: Default::default() };
+                    let kind = SourceKind::Camera { device_id: c.id.clone(), mode: Default::default(), audio: Default::default() };
                     let name = c.name.clone();
                     menu = menu.item(PopupMenuItem::new(trf!("Cámara: {name}", "Camera: {name}")).icon(icon("camera").mr_1()).on_click(
                         move |_, _, cx| {
