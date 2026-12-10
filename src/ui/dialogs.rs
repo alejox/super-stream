@@ -400,7 +400,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                 .child(div().text_sm().truncate().child(choice.title.clone()))
                 .child(div().text_xs().truncate().text_color(theme.muted_foreground).child(choice.detail.clone()))
         });
-        dialog.title(title).w(px(520.)).child(
+        super::dialog_drag::movable(dialog, "add-source", title).w(px(520.)).child(
             v_flex()
                 .max_h(px(420.))
                 .gap_0p5()
@@ -421,8 +421,7 @@ pub fn rename_scene(m: &mut MainView, window: &mut Window, cx: &mut Context<Main
     input.update(cx, |state, cx| state.focus(window, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         let (input2, main) = (input.clone(), main.clone());
-        dialog
-            .title(tr("Renombrar escena", "Rename scene"))
+        super::dialog_drag::movable(dialog, "rename-scene", tr("Renombrar escena", "Rename scene"))
             .w(px(420.))
             .child(Input::new(&input))
             .footer(
@@ -2364,8 +2363,8 @@ pub fn edit_source(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Cont
     // Cacheado: la capa de diálogos se rehace con cada frame del preview.
     let body = cx.new(|_| super::measured::Measured::new(entity));
     window.open_dialog(cx, move |dialog, _, cx| {
-        dialog
-            .title(title.clone())
+        // Se aparta para ver el cambio en la vista previa; vuelve a abrirse donde se dejó.
+        super::dialog_drag::movable(dialog, "source-properties", title.clone())
             .w(px(520.))
             .child(div().max_h(px(560.)).overflow_y_scrollbar().child(super::measured::Measured::element(&body, cx)))
             .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Hecho", "Done")))))

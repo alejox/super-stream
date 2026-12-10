@@ -75,8 +75,7 @@ pub fn open_tab(m: &mut MainView, tab: usize, window: &mut Window, cx: &mut Cont
     let tabs = cx.new(|cx| SettingsTabs { _sub: cx.observe(&view, |_, _, cx| cx.notify()), view: view.clone() });
     let tabs = cx.new(|_| super::measured::Measured::new(tabs));
     window.open_dialog(cx, move |dialog, _, cx| {
-        dialog
-            .title(tr("Ajustes", "Settings"))
+        super::dialog_drag::movable(dialog, "settings", tr("Ajustes", "Settings"))
             .w(px(780.))
             .child(
                 v_flex()

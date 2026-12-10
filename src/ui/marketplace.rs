@@ -440,8 +440,7 @@ pub fn open(window: &mut Window, cx: &mut Context<MainView>) {
     // Cacheado: la capa de diálogos se rehace con cada frame del preview.
     let body = cx.new(|_| super::measured::Measured::new(entity));
     window.open_dialog(cx, move |dialog, _, cx| {
-        dialog
-            .title(tr("Marketplace de overlays", "Overlay marketplace"))
+        super::dialog_drag::movable(dialog, "marketplace", tr("Marketplace de overlays", "Overlay marketplace"))
             .w(px(720.))
             .child(div().max_h(px(560.)).overflow_y_scrollbar().child(super::measured::Measured::element(&body, cx)))
             .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Hecho", "Done")))))

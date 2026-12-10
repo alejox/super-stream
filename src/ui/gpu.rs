@@ -93,7 +93,7 @@ pub fn open(main: Entity<MainView>, window: &mut Window, cx: &mut App) {
     });
     let body = cx.new(|_| super::measured::Measured::new(panel));
     window.open_dialog(cx, move |dialog, _, cx| {
-        dialog.title("GPU").w(px(560.)).child(super::measured::Measured::element(&body, cx))
+        super::dialog_drag::movable(dialog, "gpu", "GPU").w(px(560.)).child(super::measured::Measured::element(&body, cx))
     });
 }
 
