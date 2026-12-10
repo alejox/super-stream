@@ -31,9 +31,8 @@ use std::time::Duration;
 pub enum NewSource {
     Display,
     Window,
-    Camera,
-    /// Capturadora (HDMI/USB) o cámara, con resolución y fps a elegir: el
-    /// «Dispositivo de captura de vídeo» de OBS.
+    /// Capturadora (HDMI/USB) o cámara, con resolución, fps y audio a elegir:
+    /// el «Dispositivo de captura de vídeo» de OBS.
     CaptureDevice,
     Image,
     Video,
@@ -52,6 +51,8 @@ struct Choice {
     title: String,
     detail: String,
     name: String,
+    /// Se ajusta al lienzo al añadirla.
+    fit: bool,
     kind: SourceKind,
 }
 
@@ -141,7 +142,7 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
             })
             .detach();
         }
-        NewSource::Display | NewSource::Window | NewSource::Camera | NewSource::CaptureDevice => {
+        NewSource::Display | NewSource::Window | NewSource::CaptureDevice => {
             if matches!(kind, NewSource::Display | NewSource::Window) && !devices::screen_permission() {
                 devices::request_screen_permission();
                 window.push_notification(
@@ -246,6 +247,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                     name: d.title.clone(),
                     title: d.title,
                     detail: d.detail,
+                    fit: true,
                     kind: SourceKind::Display { display_id: d.id, show_cursor: true, uuid: d.uuid },
                 })
                 .collect(),
@@ -261,27 +263,21 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                     title: w.title.clone(),
                     detail: format!("{} · {}×{}", w.app, w.width, w.height),
                     name: format!("{} — {}", w.app, w.title),
+                    fit: true,
                     kind: SourceKind::Window { window_id: w.id, title: w.title.clone() },
                 })
                 .collect(),
         ),
-        _ => {
-            let capture = kind == NewSource::CaptureDevice;
-            let mut cameras = found.cameras.clone();
+        NewSource::CaptureDevice => {
             // Las capturadoras (USB) primero.
-            if capture {
-                cameras.sort_by_key(|c| !c.external);
-            }
+            let mut cameras = found.cameras.clone();
+            cameras.sort_by_key(|c| !c.external);
             (
-                if capture { tr("Dispositivo de captura de vídeo", "Video capture device") } else { tr("Cámara", "Camera") },
-                if capture {
-                    tr(
-                        "No se encontró ningún dispositivo de vídeo. Conecta la capturadora por USB y vuelve a intentarlo.",
-                        "No video device found. Plug the capture card in over USB and try again.",
-                    )
-                } else {
-                    tr("No se encontró ninguna cámara.", "No camera found.")
-                },
+                tr("Dispositivo de captura de vídeo", "Video capture device"),
+                tr(
+                    "No se encontró ningún dispositivo de vídeo. Conecta la capturadora o la cámara y vuelve a intentarlo.",
+                    "No video device found. Plug in the capture card or camera and try again.",
+                ),
                 cameras
                     .iter()
                     .map(|c| Choice {
@@ -292,14 +288,17 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                             tr("Cámara integrada", "Built-in camera").into()
                         },
                         name: c.name.clone(),
+                        // Una capturadora ocupa el lienzo; la cámara del Mac, una esquina.
+                        fit: c.external,
                         kind: SourceKind::Camera { device_id: c.id.clone(), mode: CameraMode::default(), audio: Default::default() },
                     })
                     .collect(),
             )
         }
+        _ => return,
     };
-    // Una capturadora ocupa el lienzo entero y abre sus propiedades para elegir
-    // resolución y fps, como en OBS.
+    // Tras añadir un dispositivo de vídeo se abren sus propiedades para elegir
+    // resolución, fps y audio, como en OBS.
     let capture = kind == NewSource::CaptureDevice;
     // Con una sola opción no hace falta preguntar.
     if kind == NewSource::Display && choices.len() == 1 {
@@ -331,7 +330,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                             )
                             .map(str::to_owned);
                         }
-                        let fit = capture || !matches!(choice.kind, SourceKind::Camera { .. });
+                        let fit = choice.fit;
                         let id = m.add_source(choice.name, choice.kind, cx);
                         if fit {
                             m.fit_to_canvas(id, cx);

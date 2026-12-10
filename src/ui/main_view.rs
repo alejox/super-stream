@@ -3350,7 +3350,6 @@ impl Dock {
                     .separator()
                     .item(item(tr("Captura de pantalla", "Screen capture"), AppIcon::Monitor.icon(), dialogs::NewSource::Display))
                     .item(item(tr("Captura de ventana", "Window capture"), AppIcon::Window.icon(), dialogs::NewSource::Window))
-                    .item(item(tr("Cámara", "Camera"), AppIcon::Camera.icon(), dialogs::NewSource::Camera))
                     .item(item(
                         tr("Dispositivo de captura de vídeo", "Video capture device"),
                         AppIcon::CaptureCard.icon(),
@@ -4555,7 +4554,7 @@ pub struct Devices {
 impl Devices {
     /// Bloqueante (hasta ~3 s): llamar en segundo plano.
     pub fn load(kind: dialogs::NewSource) -> Self {
-        if matches!(kind, dialogs::NewSource::Camera | dialogs::NewSource::CaptureDevice) {
+        if kind == dialogs::NewSource::CaptureDevice {
             Self { shareable: ShareableContent::default(), cameras: devices::list_cameras() }
         } else {
             Self { shareable: devices::list_shareable(), cameras: Vec::new() }

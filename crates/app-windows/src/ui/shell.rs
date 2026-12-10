@@ -495,7 +495,7 @@ impl Shell {
                     let weak = weak.clone();
                     let kind = SourceKind::Camera { device_id: c.id.clone(), mode: Default::default(), audio: Default::default() };
                     let name = c.name.clone();
-                    menu = menu.item(PopupMenuItem::new(trf!("Cámara: {name}", "Camera: {name}")).icon(icon("camera").mr_1()).on_click(
+                    menu = menu.item(PopupMenuItem::new(trf!("Dispositivo de captura de vídeo: {name}", "Video capture device: {name}")).icon(icon("camera").mr_1()).on_click(
                         move |_, _, cx| {
                             let (name, kind) = (name.clone(), kind.clone());
                             weak.update(cx, |this, cx| this.add_source(name, kind, cx)).ok();
@@ -980,7 +980,7 @@ fn kind_label(kind: &SourceKind) -> &'static str {
     match kind {
         SourceKind::Display { .. } => tr("Pantalla", "Display"),
         SourceKind::Window { .. } => tr("Ventana", "Window"),
-        SourceKind::Camera { .. } => tr("Cámara", "Camera"),
+        SourceKind::Camera { .. } => tr("Dispositivo de captura de vídeo", "Video capture device"),
         SourceKind::Image { .. } => tr("Imagen", "Image"),
         SourceKind::Video { .. } => tr("Vídeo", "Video"),
         SourceKind::Color { .. } => "Color",
