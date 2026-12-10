@@ -1975,6 +1975,158 @@ pub struct Config {
     pub event_actions: Vec<EventAction>,
     /// Filtros y emotes del chat combinado.
     pub chat: ChatSettings,
+    /// Bot propio del chat: comandos, mensajes automáticos y gracias por eventos.
+    pub bot: BotSettings,
+}
+
+/// El bot del chat. Escribe con tu cuenta de Twitch o de YouTube, en el chat
+/// de tu canal (no en los de «Más canales»).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotSettings {
+    pub enabled: bool,
+    /// En qué chats responde.
+    pub twitch: bool,
+    /// Cada mensaje gasta cuota de la API de YouTube: de serie, no.
+    pub youtube: bool,
+    pub commands: Vec<BotCommand>,
+    pub timers: Vec<BotTimer>,
+    /// Los mensajes automáticos, sólo mientras se emite.
+    pub timers_only_live: bool,
+    /// Una por evento del directo (ver [`BotSettings::reply`]).
+    pub replies: Vec<BotReply>,
+}
+
+impl Default for BotSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            twitch: true,
+            youtube: false,
+            commands: vec![BotCommand {
+                trigger: tr("!comandos", "!commands").into(),
+                response: tr("Comandos: {comandos}", "Commands: {commands}").into(),
+                ..BotCommand::default()
+            }],
+            timers: Vec::new(),
+            timers_only_live: true,
+            replies: StreamEvent::ALL.iter().map(|e| BotReply::default_for(*e)).collect(),
+        }
+    }
+}
+
+impl BotSettings {
+    /// La respuesta a `event` (las que falten en un archivo viejo, apagadas).
+    pub fn reply(&self, event: StreamEvent) -> BotReply {
+        self.replies.iter().find(|r| r.event == event).cloned().unwrap_or_else(|| BotReply {
+            enabled: false,
+            ..BotReply::default_for(event)
+        })
+    }
+
+    pub fn reply_mut(&mut self, event: StreamEvent) -> &mut BotReply {
+        if let Some(ix) = self.replies.iter().position(|r| r.event == event) {
+            return &mut self.replies[ix];
+        }
+        self.replies.push(BotReply { enabled: false, ..BotReply::default_for(event) });
+        self.replies.last_mut().expect("recién añadida")
+    }
+
+    /// Responde a `event` en algún chat.
+    pub fn replies_to(&self, event: StreamEvent) -> bool {
+        self.enabled && (self.twitch || self.youtube) && {
+            let reply = self.reply(event);
+            reply.enabled && !reply.text.trim().is_empty()
+        }
+    }
+}
+
+/// «!discord» → «Únete: https://…».
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotCommand {
+    pub id: u64,
+    pub enabled: bool,
+    /// Uno o varios, separados por comas («!discord, !dc»); la «!» es opcional.
+    pub trigger: String,
+    pub response: String,
+    /// Segundos antes de volver a responder al mismo comando.
+    pub cooldown: u32,
+    /// Sólo para moderadores y para ti.
+    pub mods_only: bool,
+}
+
+impl Default for BotCommand {
+    fn default() -> Self {
+        Self { id: new_id(), enabled: true, trigger: String::new(), response: String::new(), cooldown: 30, mods_only: false }
+    }
+}
+
+impl BotCommand {
+    /// Las palabras que lo activan, en minúsculas y con su «!».
+    pub fn triggers(&self) -> Vec<String> {
+        self.trigger
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|t| t.trim().trim_start_matches('!').to_lowercase())
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("!{t}"))
+            .collect()
+    }
+}
+
+/// Un mensaje que el bot escribe cada cierto tiempo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotTimer {
+    pub id: u64,
+    pub enabled: bool,
+    pub text: String,
+    pub minutes: u32,
+    /// Mensajes del chat que tienen que llegar entre uno y otro (para no
+    /// escribir solo en un chat vacío).
+    pub min_messages: u32,
+}
+
+impl Default for BotTimer {
+    fn default() -> Self {
+        Self { id: new_id(), enabled: true, text: String::new(), minutes: 15, min_messages: 5 }
+    }
+}
+
+/// Lo que el bot contesta a un evento del directo (raid, seguidor…).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotReply {
+    pub event: StreamEvent,
+    pub enabled: bool,
+    pub text: String,
+}
+
+impl Default for BotReply {
+    fn default() -> Self {
+        Self::default_for(StreamEvent::default())
+    }
+}
+
+impl BotReply {
+    /// La de serie: de entrada, sólo se da las gracias por las raids.
+    pub fn default_for(event: StreamEvent) -> Self {
+        let text = match event {
+            StreamEvent::Follow => tr("¡Gracias por seguir el canal, {usuario}!", "Thanks for the follow, {user}!"),
+            StreamEvent::Subscription => tr("¡Gracias por suscribirte, {usuario}! 💜", "Thanks for subscribing, {user}! 💜"),
+            StreamEvent::Resubscription => {
+                tr("¡{usuario} lleva {cantidad} meses! Gracias por seguir aquí 💜", "{user} has been here {amount} months! Thanks for staying 💜")
+            }
+            StreamEvent::Gift => tr("¡Gracias por el regalo, {usuario}! 🎁", "Thanks for the gift, {user}! 🎁"),
+            StreamEvent::Raid => tr(
+                "¡Gracias por la raid, {usuario}! Bienvenidos los {cantidad} que llegáis 🎉",
+                "Thanks for the raid, {user}! Welcome to the {amount} of you 🎉",
+            ),
+            StreamEvent::Bits => tr("¡Gracias por los {cantidad} bits, {usuario}!", "Thanks for the {amount} bits, {user}!"),
+            StreamEvent::SuperChat => tr("¡Gracias por el Super Chat, {usuario}!", "Thanks for the Super Chat, {user}!"),
+        };
+        Self { event, enabled: event == StreamEvent::Raid, text: text.into() }
+    }
 }
 
 /// Bots habituales: sus mensajes se ocultan de serie.
@@ -2490,6 +2642,7 @@ impl Default for Config {
             mouse_buttons: Vec::new(),
             event_actions: Vec::new(),
             chat: ChatSettings::default(),
+            bot: BotSettings::default(),
         }
     }
 }

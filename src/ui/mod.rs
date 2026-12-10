@@ -1,6 +1,7 @@
 //! Interfaz GPUI: arranque de la app, tema, recursos y utilidades compartidas.
 
 mod about;
+mod bot;
 mod clipboard;
 mod dialogs;
 mod dialog_drag;

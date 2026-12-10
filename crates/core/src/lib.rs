@@ -10,6 +10,7 @@
 //! - [`disk`]: espacio libre (Unix aquí; Windows pone su gancho).
 //! - [`threads`]: prioridad de los hilos (cada app pone el gancho del sistema).
 //! - [`twitch`] y [`youtube`]: inicio de sesión, clave de emisión y chat.
+//! - [`bot`]: el bot propio del chat (comandos, mensajes automáticos, gracias).
 //!
 //! Aquí no hay `unsafe` ni nada de Metal, Direct3D, cámaras o micrófonos: eso
 //! vive en cada motor.
@@ -18,6 +19,7 @@
 
 #[macro_use]
 pub mod i18n;
+pub mod bot;
 pub mod config;
 pub mod disk;
 pub mod flv;

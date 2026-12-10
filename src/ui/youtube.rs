@@ -114,6 +114,7 @@ impl YouTube {
                 member: !moderator,
                 verified: false,
                 avatar: String::new(),
+                history: false,
             })
         };
         self.on_event(message("y1", "Laura", "¡Hola desde YouTube!", None, true), cx);
@@ -448,6 +449,7 @@ impl YouTube {
     fn on_event_batch(&mut self, events: impl IntoIterator<Item = Event>, cx: &mut Context<Self>) {
         let mut lines = Vec::new();
         let mut stream_events = Vec::new();
+        let mut heard = Vec::new();
         let flush = |chat: &Entity<Chat>, lines: &mut Vec<Line>, cx: &mut Context<Self>| {
             if !lines.is_empty() {
                 let batch = std::mem::take(lines);
@@ -468,6 +470,13 @@ impl YouTube {
                 Event::Message(message) => {
                     if let Some((alert, amount)) = message.alert {
                         stream_events.push(stream_event(alert, &message.name, amount, &message.text));
+                    } else if !message.history {
+                        heard.push(superstream_core::bot::Incoming {
+                            platform: Platform::YouTube,
+                            user: message.name.clone(),
+                            text: message.text.clone(),
+                            moderator: message.owner || message.moderator,
+                        });
                     }
                     lines.push(Line::Message(to_message(message)))
                 }
@@ -490,11 +499,15 @@ impl YouTube {
             }
         }
         flush(&self.chat, &mut lines, cx);
-        if !stream_events.is_empty() {
+        if !stream_events.is_empty() || !heard.is_empty() {
             // Puede llegar en plena actualización de `MainView`: se le pasa después.
             let main = self.main.clone();
             cx.defer(move |cx| {
-                main.update(cx, |m, cx| stream_events.into_iter().for_each(|e| m.stream_event(e, cx))).ok();
+                main.update(cx, |m, cx| {
+                    m.bot_heard(Platform::YouTube, heard, &stream_events, cx);
+                    stream_events.into_iter().for_each(|e| m.stream_event(e, cx));
+                })
+                .ok();
             });
         }
     }
@@ -502,6 +515,19 @@ impl YouTube {
     fn set_viewers(&self, viewers: Option<u64>, cx: &mut App) {
         if let Some(main) = self.main.upgrade() {
             main.update(cx, |m, cx| m.set_viewers(Platform::YouTube, viewers, cx));
+        }
+    }
+
+    /// Si se puede escribir en el chat ahora (hay un directo activo).
+    pub fn can_send(&self) -> bool {
+        self.poller.is_some() && self.is_live()
+    }
+
+    /// Lo que escribe el bot: sin avisos si no hay directo.
+    pub fn send_bot(&mut self, text: &str) -> bool {
+        match &self.poller {
+            Some(poller) if self.is_live() => poller.send(text.trim().to_string()),
+            _ => false,
         }
     }
 

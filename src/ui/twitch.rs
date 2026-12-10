@@ -319,7 +319,10 @@ impl Twitch {
                         return None;
                     }
                     let wanted = this.main.upgrade().is_some_and(|m| {
-                        m.read(cx).config.event_actions.iter().any(|a| a.enabled && a.event == crate::config::StreamEvent::Follow)
+                        let config = &m.read(cx).config;
+                        let follow = crate::config::StreamEvent::Follow;
+                        config.event_actions.iter().any(|a| a.enabled && a.event == follow)
+                            || (config.bot.twitch && config.bot.replies_to(follow))
                     });
                     Some(this.client.clone().zip(this.user.clone()).filter(|_| wanted && !this.missing_scopes))
                 });
@@ -354,7 +357,10 @@ impl Twitch {
                         if !events.is_empty()
                             && let Some(main) = this.main.upgrade()
                         {
-                            main.update(cx, |m, cx| events.into_iter().for_each(|e| m.stream_event(e, cx)));
+                            main.update(cx, |m, cx| {
+                                m.bot_heard(Platform::Twitch, Vec::new(), &events, cx);
+                                events.into_iter().for_each(|e| m.stream_event(e, cx));
+                            });
                         }
                         true
                     })
@@ -605,6 +611,7 @@ impl Twitch {
         let mut lines = Vec::new();
         let mut alerts = Vec::new();
         let mut stream_events = Vec::new();
+        let mut heard = Vec::new();
         let flush = |chat: &Entity<Chat>, lines: &mut Vec<Line>, cx: &mut Context<Self>| {
             if !lines.is_empty() {
                 let batch = std::mem::take(lines);
@@ -625,6 +632,15 @@ impl Twitch {
                     }
                     let alert = message.notice.as_ref().and_then(|(kind, _)| alert_event(*kind));
                     stream_events.extend(stream_event(&message));
+                    if message.notice.is_none() {
+                        let user = if message.display_name.is_empty() { &message.login } else { &message.display_name };
+                        heard.push(superstream_core::bot::Incoming {
+                            platform: Platform::Twitch,
+                            user: user.clone(),
+                            text: message.text.clone(),
+                            moderator: message.badges.iter().any(|(name, _)| name == "broadcaster" || name == "moderator"),
+                        });
+                    }
                     let message = to_message(message);
                     if let Some(event) = alert {
                         alerts.push((event, message.clone()));
@@ -661,11 +677,15 @@ impl Twitch {
         if !alerts.is_empty() {
             self.chat.update(cx, |c, cx| c.queue_twitch_alerts(alerts, cx));
         }
-        if !stream_events.is_empty() {
+        if !stream_events.is_empty() || !heard.is_empty() {
             // Puede llegar en plena actualización de `MainView`: se le pasa después.
             let main = self.main.clone();
             cx.defer(move |cx| {
-                main.update(cx, |m, cx| stream_events.into_iter().for_each(|e| m.stream_event(e, cx))).ok();
+                main.update(cx, |m, cx| {
+                    m.bot_heard(Platform::Twitch, heard, &stream_events, cx);
+                    stream_events.into_iter().for_each(|e| m.stream_event(e, cx));
+                })
+                .ok();
             });
         }
     }
@@ -695,12 +715,41 @@ impl Twitch {
             }
         };
         match command {
-            None => self.send_message(text, false, cx),
+            None => {
+                let sent = self.send_message(text, false, cx);
+                if sent {
+                    // Tus propios comandos («!discord») también los contesta el bot.
+                    let name = self.me.as_ref().map(|me| me.display_name.clone());
+                    let name = name.or_else(|| self.user.as_ref().map(|u| u.display_name.clone())).unwrap_or_default();
+                    let heard = superstream_core::bot::Incoming { platform: Platform::Twitch, user: name, text: text.to_string(), moderator: true };
+                    let main = self.main.clone();
+                    cx.defer(move |cx| {
+                        main.update(cx, |m, cx| m.bot_heard(Platform::Twitch, vec![heard], &[], cx)).ok();
+                    });
+                }
+                sent
+            }
             Some(Command::Me(action)) => self.send_message(&action, true, cx),
             Some(command) => {
                 self.run_command(command, cx);
                 true
             }
+        }
+    }
+
+    /// Si se puede escribir en el chat ahora.
+    pub fn can_send(&self) -> bool {
+        self.irc.is_some() && self.user.is_some() && self.chat_status == ChatStatus::Connected
+    }
+
+    /// Lo que escribe el bot: un mensaje normal (o `/me`), nunca un comando.
+    pub fn send_bot(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.can_send() {
+            return false;
+        }
+        match text.strip_prefix("/me ") {
+            Some(action) => self.send_message(action.trim(), true, cx),
+            None => self.send_message(text, false, cx),
         }
     }
 

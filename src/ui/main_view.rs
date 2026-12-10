@@ -179,6 +179,8 @@ pub struct MainView {
     pub youtube: Entity<YouTube>,
     /// Kick y otros canales de Twitch (Ajustes → Chat).
     pub channels: Entity<super::channels::Channels>,
+    /// Bot propio del chat (Ajustes → Bot).
+    pub bot: Entity<super::bot::ChatBot>,
     /// Ventana flotante del chat, si está abierta.
     pub float_chat: Option<AnyWindowHandle>,
     /// Mensaje del chat que se muestra ahora en el directo.
@@ -309,6 +311,7 @@ impl MainView {
         let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone()));
         let youtube = cx.new(|_| YouTube::new(weak.clone(), chat.clone()));
         let channels = cx.new(|_| super::channels::Channels::new(weak, chat.clone(), twitch.clone()));
+        let bot = cx.new(|_| super::bot::ChatBot::new(&twitch, &youtube, &config.bot));
         let ticker = cx.new(|_| Ticker);
         let preview_signal = cx.new(|_| Ticker);
         let live_signal = cx.new(|_| Ticker);
@@ -341,6 +344,7 @@ impl MainView {
             twitch,
             youtube,
             channels,
+            bot,
             float_chat: None,
             chat_highlight: None,
             editing: Canvas::Main,
@@ -438,6 +442,8 @@ impl MainView {
 
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
         self.sync_displays(cx);
+        let live = self.engine.is_streaming();
+        self.bot.update(cx, |bot, cx| bot.tick(live, cx));
         let stats = self.engine.stats();
         // Los dispositivos se consultan en segundo plano: AVFoundation puede
         // tardar mientras se conecta uno (Bluetooth, USB) y aquí congelaría la
@@ -726,6 +732,25 @@ impl MainView {
     }
 
     /// Tras cambiar los filtros o los emotes del chat en `config.chat`.
+    /// Lo que ha llegado al chat de tu canal en `platform` y sus eventos del directo: al bot.
+    pub fn bot_heard(
+        &mut self,
+        platform: Platform,
+        messages: Vec<superstream_core::bot::Incoming>,
+        events: &[crate::config::StreamEventInfo],
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.bot.enabled {
+            self.bot.update(cx, |bot, cx| bot.heard(platform, messages, events, cx));
+        }
+    }
+
+    pub fn bot_settings_changed(&mut self, cx: &mut Context<Self>) {
+        let settings = self.config.bot.clone();
+        self.bot.update(cx, |bot, _| bot.set_settings(&settings));
+        self.settings_changed(cx);
+    }
+
     pub fn chat_settings_changed(&mut self, cx: &mut Context<Self>) {
         let settings = self.config.chat.clone();
         self.chat.update(cx, |c, cx| c.set_settings(&settings, cx));

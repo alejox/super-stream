@@ -359,7 +359,7 @@ fn renders_main_window_and_every_settings_tab(cx: &mut TestAppContext) {
     let (handle, shell) = open_shell(cx, config);
     let main = shell.read_with(cx, |shell, _| shell.main().clone());
     main.update(cx, |m, cx| m.set_editing(Canvas::Vertical, cx));
-    for tab in 0..8 {
+    for tab in 0..9 {
         cx.update_window(handle, |_, window, cx| {
             main.update(cx, |m, cx| settings::open_tab(m, tab, window, cx));
             frame(window, cx);
