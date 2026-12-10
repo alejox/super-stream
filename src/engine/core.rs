@@ -27,7 +27,7 @@ use parking_lot::{Mutex, RwLock};
 use std::any::Any;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -328,7 +328,11 @@ struct RenderSession {
 }
 
 struct Inner {
+    /// Lo que sale por el programa: la escena activa y, al final, las fuentes
+    /// de la capa global (las últimas `overlay_len`).
     scene: Mutex<Arc<Scene>>,
+    /// Se escribe con `scene` bloqueado; se lee junto a ella.
+    overlay_len: AtomicUsize,
     scene_version: AtomicU64,
     video: Mutex<VideoSettings>,
     /// Tamaño del lienzo vertical (`None`: desactivado).
@@ -595,7 +599,8 @@ impl Engine {
         let (preview_tx, preview_rx) = async_channel::bounded(1);
         let vertical = config.vertical.enabled.then_some((config.vertical.width, config.vertical.height));
         let inner = Arc::new(Inner {
-            scene: Mutex::new(Arc::new(config.active_scene().clone())),
+            scene: Mutex::new(Arc::new(config.program_scene())),
+            overlay_len: AtomicUsize::new(config.overlay().map_or(0, |o| o.sources.len())),
             scene_version: AtomicU64::new(1),
             video: Mutex::new(config.video.clone()),
             vertical: Mutex::new(vertical),
@@ -693,23 +698,39 @@ impl Engine {
         self.inner.scene_version.fetch_add(1, Ordering::Release);
     }
 
-    /// Cambia la escena. Si es otra escena (no una edición de la misma), el
-    /// cambio se hace con la transición configurada.
+    /// Cambia la escena (sin capa global). Si es otra escena (no una edición
+    /// de la misma), el cambio se hace con la transición configurada.
     pub fn set_scene(&self, scene: &Scene) {
-        let next = Arc::new(scene.clone());
+        self.set_program(scene, None);
+    }
+
+    /// La escena y, encima de ella y de cualquier transición, la capa global:
+    /// sus fuentes no se funden al cambiar de escena (como un *downstream keyer*).
+    pub fn set_program(&self, scene: &Scene, overlay: Option<&Scene>) {
+        let next = Arc::new(scene.with_overlay(overlay));
+        let overlay_len = next.sources.len() - scene.sources.len();
         {
             let mut current = self.inner.scene.lock();
             if current.id != next.id {
                 let settings = *self.inner.transition.lock();
                 let duration = settings.duration();
+                // La escena saliente se funde sin la capa global: ésa sigue encima.
+                let previous = self.inner.overlay_len.load(Ordering::Acquire);
+                let own = current.sources.len().saturating_sub(previous);
+                let from = if own == current.sources.len() {
+                    current.clone()
+                } else {
+                    Arc::new(Scene { sources: current.sources[..own].to_vec(), ..Scene::clone(&current) })
+                };
                 *self.inner.active_transition.lock() = (!duration.is_zero()).then(|| Transition {
-                    from: current.clone(),
+                    from,
                     start: Instant::now(),
                     duration,
                     kind: settings.kind,
                 });
             }
             *current = next;
+            self.inner.overlay_len.store(overlay_len, Ordering::Release);
         }
         self.inner.scene_version.fetch_add(1, Ordering::Release);
         self.inner.sync_captures();
@@ -792,6 +813,12 @@ impl Engine {
         }
         let mut current = self.inner.preview_canvases.lock();
         *current = wanted;
+    }
+
+    /// ¿El vídeo (o sonido) de `path` llegó al final sin repetirse? Lo usa «Disparar».
+    pub fn video_ended(&self, path: &str) -> bool {
+        let key = CaptureKey::Video(path.to_string());
+        self.inner.captures.lock().get(&key).and_then(|c| c.video.as_ref()).is_some_and(|v| v.ended.load(Ordering::Acquire))
     }
 
     /// Cierra y vuelve a abrir la captura de una fuente (recargar una página).
@@ -1682,6 +1709,10 @@ impl RenderInput {
 struct RenderScene {
     original: Arc<Scene>,
     layout: Arc<Scene>,
+    /// Con capa global: la escena sin ella y la capa sola (sus índices empiezan
+    /// en `layout.sources.len() - overlay.sources.len()`). En las transiciones,
+    /// sólo la primera se funde.
+    split: Option<(Arc<Scene>, Arc<Scene>)>,
     size: (u32, u32),
     frames: HashMap<usize, RenderInput>,
     /// Final (ms UNIX) y segundos visibles en la última comprobación.
@@ -1689,11 +1720,18 @@ struct RenderScene {
 }
 
 impl RenderScene {
-    fn resolve(original: &Arc<Scene>, canvas: Canvas, size: (u32, u32), slots: &CaptureSlots) -> Self {
+    fn resolve(original: &Arc<Scene>, overlay_len: usize, canvas: Canvas, size: (u32, u32), slots: &CaptureSlots) -> Self {
         let layout = match canvas {
             Canvas::Main => original.clone(),
             Canvas::Vertical => Arc::new(original.for_canvas(canvas)),
         };
+        let split = (overlay_len > 0 && overlay_len <= layout.sources.len()).then(|| {
+            let (own, overlay) = layout.sources.split_at(layout.sources.len() - overlay_len);
+            let part = |sources: &[Source]| Arc::new(Scene { sources: sources.to_vec(), ..Scene::new(layout.name.clone()) });
+            let mut own = part(own);
+            Arc::make_mut(&mut own).id = layout.id;
+            (own, part(overlay))
+        });
         let (w, h) = (size.0 as f32, size.1 as f32);
         let background = layout.sources.iter().rposition(|s| {
             s.visible && matches!(s.kind, SourceKind::Color { .. }) && s.opacity >= 1.0
@@ -1721,7 +1759,7 @@ impl RenderScene {
                 clocks.push((ends_at_ms, u64::MAX));
             }
         }
-        Self { original: original.clone(), layout, size, frames, clocks }
+        Self { original: original.clone(), layout, split, size, frames, clocks }
     }
 
     fn changed(&mut self, now_ms: u64) -> bool {
@@ -1740,6 +1778,25 @@ impl RenderScene {
 
     fn layers(&self, comp: &mut Compositor, now_ms: u64) -> Vec<super::compositor::Layer> {
         comp.compose_at(&self.layout, now_ms, |i| self.frames.get(&i)?.slot.frame())
+    }
+
+    /// Las capas de la escena sin la capa global.
+    fn own_layers(&self, comp: &mut Compositor, now_ms: u64) -> Vec<super::compositor::Layer> {
+        match &self.split {
+            Some((own, _)) => comp.compose_at(own, now_ms, |i| self.frames.get(&i)?.slot.frame()),
+            None => self.layers(comp, now_ms),
+        }
+    }
+
+    /// Las capas de la capa global (vacío si no tiene).
+    fn overlay_layers(&self, comp: &mut Compositor, now_ms: u64) -> Vec<super::compositor::Layer> {
+        let Some((own, overlay)) = &self.split else { return Vec::new() };
+        let offset = own.sources.len();
+        // Componer otra escena no debe borrar dónde quedó el mensaje del chat.
+        let chat_rect = comp.chat_rect;
+        let layers = comp.compose_at(overlay, now_ms, |i| self.frames.get(&(i + offset))?.slot.frame());
+        comp.chat_rect = comp.chat_rect.or(chat_rect);
+        layers
     }
 }
 
@@ -1762,17 +1819,19 @@ fn submit_scene(
             .or_else(|| preview_size.and_then(|_| comp.submit_frame(&layers, target, None)))?;
         return Some((pending, Some(layers)));
     };
-    let (mut first, mut second, opacity) = match kind {
+    let (first, second, opacity) = match kind {
         TransitionKind::FadeToBlack => {
             let (shown, opacity) = if t < 0.5 { (from, 1.0 - ease(t * 2.0)) } else { (scene, ease(t * 2.0 - 1.0)) };
-            (shown.layers(comp, now_ms), None, opacity)
+            (shown.own_layers(comp, now_ms), None, opacity)
         }
         TransitionKind::Fade | TransitionKind::Cut => {
-            (from.layers(comp, now_ms), Some(scene.layers(comp, now_ms)), ease(t))
+            (from.own_layers(comp, now_ms), Some(scene.own_layers(comp, now_ms)), ease(t))
         }
     };
-    on_top_in_preview(comp, target, second.as_mut().unwrap_or(&mut first));
-    let mut submit = |preview| comp.submit_transition(&first, second.as_deref(), opacity, target, preview);
+    // La capa global (y lo de Twitch en el preview) queda encima, sin fundirse.
+    let mut top = scene.overlay_layers(comp, now_ms);
+    on_top_in_preview(comp, target, &mut top);
+    let mut submit = |preview| comp.submit_transition(&first, second.as_deref(), opacity, &top, target, preview);
     let pending = submit(preview_size).or_else(|| preview_size.and_then(|_| submit(None)))?;
     Some((pending, None))
 }
@@ -1975,7 +2034,10 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             inner.sync_captures();
         }
         let version = inner.scene_version.load(Ordering::Acquire);
-        let scene = inner.scene.lock().clone();
+        let (scene, overlay_len) = {
+            let scene = inner.scene.lock();
+            (scene.clone(), inner.overlay_len.load(Ordering::Acquire))
+        };
         let slots = inner.capture_slots.lock().clone();
         let slots_changed = !Arc::ptr_eq(&last_slots, &slots);
         last_slots = slots;
@@ -2066,13 +2128,13 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 comp.set_canvas(size.0, size.1);
                 let refresh = slots_changed || scenes[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, &scene));
                 if refresh {
-                    scenes[i] = Some(RenderScene::resolve(&scene, canvas, size, &last_slots));
+                    scenes[i] = Some(RenderScene::resolve(&scene, overlay_len, canvas, size, &last_slots));
                 }
                 let shown = scenes[i].as_mut().unwrap();
                 let inputs_changed = shown.changed(wall_ms);
                 let from = transition.as_ref().map(|(from, t, kind)| {
                     if slots_changed || outgoing[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, from)) {
-                        outgoing[i] = Some(RenderScene::resolve(from, canvas, size, &last_slots));
+                        outgoing[i] = Some(RenderScene::resolve(from, 0, canvas, size, &last_slots));
                     }
                     (outgoing[i].as_ref().unwrap(), *t, *kind)
                 });
@@ -2394,8 +2456,8 @@ fn only_visible_inputs_and_completed_masks_invalidate_each_canvas() {
     let raw = Arc::<FrameSlot>::default();
     let mask = Arc::<MaskedSlot>::default();
     let slots = HashMap::from([(CaptureKey::Window(1), CaptureSlot { raw: raw.clone(), mask: Some(mask.clone()) })]);
-    let mut main = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
-    let mut vertical = RenderScene::resolve(&scene, Canvas::Vertical, size, &slots);
+    let mut main = RenderScene::resolve(&scene, 0, Canvas::Main, size, &slots);
+    let mut vertical = RenderScene::resolve(&scene, 0, Canvas::Vertical, size, &slots);
     let frame = BufferPool::new(16, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
     raw.publish(frame.clone());
     assert!(main.changed(0) && vertical.changed(0), "hasta la primera máscara ambos usan el original");
@@ -2421,7 +2483,7 @@ fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     let raw = Arc::<FrameSlot>::default();
     let slots = HashMap::from([(CaptureKey::Window(1), CaptureSlot { raw: raw.clone(), mask: None })]);
     let mut scene = Arc::new(scene);
-    let mut render = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
+    let mut render = RenderScene::resolve(&scene, 0, Canvas::Main, size, &slots);
     let frame = |w| BufferPool::new(w, 16, kCVPixelFormatType_32BGRA, ColorMatrix::Bt709).unwrap().next().unwrap();
     raw.publish(frame(16));
     assert!(render.changed(0));
@@ -2430,7 +2492,7 @@ fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     raw.publish(frame(24));
     assert!(render.changed(0), "el editor recibe los cambios de tamaño");
     Arc::make_mut(&mut scene).sources[1].opacity = 0.99;
-    let mut render = RenderScene::resolve(&scene, Canvas::Main, size, &slots);
+    let mut render = RenderScene::resolve(&scene, 0, Canvas::Main, size, &slots);
     assert!(render.changed(0));
     raw.publish(frame(24));
     assert!(render.changed(0), "la transparencia vuelve a mostrar la captura");

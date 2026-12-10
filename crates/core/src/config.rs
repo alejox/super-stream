@@ -1686,17 +1686,43 @@ impl Source {
     }
 }
 
+/// ¿Es un archivo de sonido (sin imagen)? Se añade como fuente «Sonido»: un
+/// vídeo sin imagen que se oye al dispararlo.
+pub fn is_audio_file(path: &str) -> bool {
+    let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "mp3" | "m4a" | "aac" | "wav" | "aif" | "aiff" | "caf")
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub id: u64,
     pub name: String,
     /// Orden de pintado: el primero queda al fondo.
     pub sources: Vec<Source>,
+    /// Capa global: no es una escena que se elija, sino lo que se ve encima de
+    /// todas (como un *downstream keyer*). Hay como mucho una, al final de la lista.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlay: bool,
 }
 
 impl Scene {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { id: new_id(), name: name.into(), sources: Vec::new() }
+        Self { id: new_id(), name: name.into(), sources: Vec::new(), overlay: false }
+    }
+
+    /// La capa global, vacía.
+    pub fn new_overlay() -> Self {
+        Self { overlay: true, ..Self::new(tr("Capa global", "Global layer")) }
+    }
+
+    /// Lo que sale por el programa: la escena con las fuentes de la capa global
+    /// encima. Conserva el id de la escena (el motor detecta así los cambios de escena).
+    pub fn with_overlay(&self, overlay: Option<&Scene>) -> Scene {
+        let mut program = self.clone();
+        if let Some(overlay) = overlay.filter(|o| o.id != self.id) {
+            program.sources.extend(overlay.sources.iter().cloned());
+        }
+        program
     }
 
     /// Pone la fuente `id` en el sitio de `onto`: delante de ella si venía de
@@ -1720,6 +1746,7 @@ impl Scene {
                 id: self.id,
                 name: self.name.clone(),
                 sources: self.sources.iter().map(|s| s.view(canvas)).collect(),
+                overlay: self.overlay,
             },
         }
     }
@@ -1771,6 +1798,8 @@ pub enum MouseAction {
     /// Inicia o pausa las cuentas atrás de la escena activa.
     ToggleCountdowns,
     ClearChatHighlight,
+    /// Dispara una fuente (ver «Disparar»), por su id.
+    Trigger(u64),
 }
 
 /// Cliente OAuth «App de escritorio» de Google Cloud, pegado en Ajustes → Emisión.
@@ -2043,7 +2072,8 @@ impl Config {
             }
         }
 
-        if !self.scenes.iter().any(|s| s.id == self.active_scene) {
+        self.normalize_overlay();
+        if !self.scenes.iter().any(|s| s.id == self.active_scene && !s.overlay) {
             self.active_scene = self.scenes[0].id;
         }
         self.ensure_vertical_layouts();
@@ -2092,14 +2122,57 @@ impl Config {
         Ok(())
     }
 
+    /// La escena en el programa. Nunca la capa global.
     pub fn active_scene(&self) -> &Scene {
-        self.scenes.iter().find(|s| s.id == self.active_scene).unwrap_or(&self.scenes[0])
+        let scenes = || self.scenes.iter().filter(|s| !s.overlay);
+        scenes().find(|s| s.id == self.active_scene).or_else(|| scenes().next()).unwrap_or(&self.scenes[0])
     }
 
     pub fn active_scene_mut(&mut self) -> &mut Scene {
         let id = self.active_scene;
-        let idx = self.scenes.iter().position(|s| s.id == id).unwrap_or(0);
+        let idx = self.scenes.iter().position(|s| s.id == id && !s.overlay)
+            .or_else(|| self.scenes.iter().position(|s| !s.overlay))
+            .unwrap_or(0);
         &mut self.scenes[idx]
+    }
+
+    /// Las escenas que se pueden elegir (todas menos la capa global).
+    pub fn regular_scenes(&self) -> impl Iterator<Item = &Scene> {
+        self.scenes.iter().filter(|s| !s.overlay)
+    }
+
+    /// La capa global, si existe.
+    pub fn overlay(&self) -> Option<&Scene> {
+        self.scenes.iter().find(|s| s.overlay)
+    }
+
+    /// La capa global; la crea (vacía) si aún no existe.
+    pub fn overlay_mut(&mut self) -> &mut Scene {
+        if !self.scenes.iter().any(|s| s.overlay) {
+            self.scenes.push(Scene::new_overlay());
+        }
+        self.scenes.iter_mut().rfind(|s| s.overlay).expect("recién creada")
+    }
+
+    /// La escena activa con la capa global encima: lo que sale por el programa.
+    pub fn program_scene(&self) -> Scene {
+        self.active_scene().with_overlay(self.overlay())
+    }
+
+    /// Como mucho una capa global, al final, y al menos una escena normal.
+    fn normalize_overlay(&mut self) {
+        let mut seen = false;
+        for scene in self.scenes.iter_mut().filter(|s| s.overlay) {
+            scene.overlay = !seen;
+            seen = true;
+        }
+        if let Some(ix) = self.scenes.iter().position(|s| s.overlay) {
+            let overlay = self.scenes.remove(ix);
+            if self.scenes.is_empty() {
+                self.scenes.push(Scene::new(tr("Escena", "Scene")));
+            }
+            self.scenes.push(overlay);
+        }
     }
 
     /// Tamaño de un lienzo.
@@ -2643,6 +2716,32 @@ mod countdown_tests {
     }
 
     #[core::prelude::v1::test]
+    fn the_global_layer_is_unique_last_and_never_active() {
+        let mut config = Config::default();
+        let first = config.scenes[0].id;
+        let mut overlay = Scene::new_overlay();
+        overlay.sources.push(Source::new("Rojo", SourceKind::Color { rgb: 0xff0000 }, (1920, 1080)));
+        let mut extra = Scene::new_overlay();
+        extra.name = "Otra".into();
+        config.scenes.insert(0, overlay.clone());
+        config.scenes.push(extra);
+        config.active_scene = overlay.id;
+        config.normalize();
+        assert_eq!(config.scenes.iter().filter(|s| s.overlay).count(), 1);
+        assert_eq!(config.scenes.last().map(|s| s.id), Some(overlay.id));
+        assert_eq!(config.active_scene().id, first);
+        let program = config.program_scene();
+        assert_eq!(program.id, first);
+        assert_eq!(program.sources.last().map(|s| s.id), overlay.sources.last().map(|s| s.id));
+        assert_eq!(config.regular_scenes().count(), 2);
+
+        let mut only = Config { scenes: vec![Scene::new_overlay()], ..Config::default() };
+        only.normalize();
+        assert!(!only.active_scene().overlay);
+        assert!(only.scenes.last().is_some_and(|s| s.overlay));
+    }
+
+    #[test]
     fn normalize_sanitizes_non_finite_values_and_duplicate_ids() {
         let mut cfg = Config::default();
         let dup_id = cfg.scenes[0].id;

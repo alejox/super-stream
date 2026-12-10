@@ -27,11 +27,14 @@ const CHANNELS: usize = 2;
 pub struct VideoControl {
     pub audio: Arc<AudioInput>,
     pub looping: AtomicBool,
+    /// Llegó al final sin bucle (se queda en el último fotograma). Lo usa
+    /// «Disparar» para ocultar la fuente al acabar.
+    pub ended: AtomicBool,
 }
 
 impl Default for VideoControl {
     fn default() -> Self {
-        Self { audio: Arc::new(AudioInput::default()), looping: AtomicBool::new(true) }
+        Self { audio: Arc::new(AudioInput::default()), looping: AtomicBool::new(true), ended: AtomicBool::new(false) }
     }
 }
 
@@ -173,12 +176,21 @@ fn play(path: &str, slot: &FrameSlot, control: &VideoControl, cancelled: &Atomic
         }
         // Sin bucle: se queda el último fotograma hasta que se active o se quite la fuente.
         let paused = !control.looping.load(Ordering::Relaxed);
+        if paused {
+            // Lo que queda en cola del audio aún suena: se avisa cuando termine de verdad.
+            let tail = Instant::now().max(origin + duration);
+            while Instant::now() < tail && !cancelled.load(Ordering::Relaxed) {
+                std::thread::sleep(MAX_WAIT);
+            }
+            control.ended.store(true, Ordering::Release);
+        }
         while !control.looping.load(Ordering::Relaxed) {
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        control.ended.store(false, Ordering::Release);
         // La vuelta empieza justo donde acaba la anterior; si ya vamos tarde, desde ahora.
         let next = origin + duration;
         let now = Instant::now();
@@ -349,4 +361,84 @@ fn run_pass(
         log::warn!("Error leyendo el vídeo: {error}");
     }
     PassEnd::Finished { produced }
+}
+
+/// Reproduce una imagen animada (GIF) en bucle mientras existe.
+pub struct AnimationPlayer {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl AnimationPlayer {
+    /// Como los vídeos, no decodifica mientras nadie usa los frames (`active`).
+    pub fn start(path: &str, slot: Arc<FrameSlot>, active: Arc<AtomicBool>) -> Self {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (path, stop) = (path.to_string(), cancelled.clone());
+        let spawned = std::thread::Builder::new().name("superstream-gif".into()).spawn(move || {
+            platform::process::set_thread_qos(platform::process::ThreadQos::UserInitiated);
+            animate(&path, &slot, &stop, &active);
+        });
+        if let Err(e) = spawned {
+            log::warn!("No se pudo arrancar el hilo de la animación: {e}");
+        }
+        Self { cancelled }
+    }
+}
+
+impl Drop for AnimationPlayer {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+fn animate(path: &str, slot: &FrameSlot, cancelled: &AtomicBool, active: &AtomicBool) {
+    use super::sys::{BufferPool, ColorMatrix};
+    let Some(animation) = platform::animation::Animation::open(path) else {
+        log::warn!("No se pudo abrir la animación {path}");
+        return;
+    };
+    let Some(first) = animation.frame(0) else { return };
+    let (w, h) = (objc2_core_graphics::CGImage::width(Some(&first)), objc2_core_graphics::CGImage::height(Some(&first)));
+    let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) else { return };
+    let Some(pool) = BufferPool::new(w.clamp(1, 8192), h.clamp(1, 8192), objc2_core_video::kCVPixelFormatType_32BGRA, ColorMatrix::Bt709)
+    else {
+        return;
+    };
+    let Some(color_space) = platform::cg::srgb() else { return };
+    let draw = |index: usize| -> bool {
+        autoreleasepool(|_| {
+            let Some(image) = animation.frame(index) else { return false };
+            let Some(mut buffer) = pool.next_mut() else { return false };
+            if !buffer.draw_image(&image, &color_space) {
+                return false;
+            }
+            slot.publish(buffer.into_shared());
+            true
+        })
+    };
+    if animation.len() == 1 {
+        draw(0);
+        while !cancelled.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        return;
+    }
+    let mut next = Instant::now();
+    let mut index = 0;
+    while !cancelled.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now < next {
+            std::thread::sleep((next - now).min(MAX_WAIT));
+            continue;
+        }
+        // Sin nadie mirando sólo avanza el reloj.
+        if active.load(Ordering::Relaxed) && !draw(index) {
+            log::warn!("Animación {path}: no se pudo leer el fotograma {index}");
+        }
+        next += animation.delay(index);
+        // Tras una parada larga (sistema dormido) no se recupera a saltos.
+        if Instant::now().saturating_duration_since(next) > Duration::from_millis(250) {
+            next = Instant::now();
+        }
+        index = (index + 1) % animation.len();
+    }
 }

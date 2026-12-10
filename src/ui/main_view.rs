@@ -134,6 +134,9 @@ struct Drag {
 }
 
 /// Estado de la aplicación y toda la lógica de edición. No es una vista.
+/// Lo que se ve una fuente disparada que no es un vídeo ni un sonido.
+pub const TRIGGER_SECS: f32 = 6.0;
+
 pub struct MainView {
     pub config: Config,
     pub engine: Engine,
@@ -196,6 +199,14 @@ pub struct MainView {
     mouse_hook: Option<::platform::input::MouseButtonHook>,
     /// Ajustes → Ratón espera a que se pulse el botón que se va a asignar.
     pub mouse_learning: bool,
+    /// Se editan las fuentes de la capa global (encima de todas las escenas)
+    /// en vez de las de la escena activa.
+    pub editing_overlay: bool,
+    /// Fuentes disparadas («Disparar»): se ven aunque estén ocultas hasta el
+    /// instante indicado o, sin él, hasta que acabe su vídeo o sonido.
+    triggered: HashMap<u64, Option<std::time::Instant>>,
+    /// Hay una tarea que vigila cuándo acaban los disparos.
+    trigger_watch: bool,
     /// Escena en pantalla y la anterior, para «volver a la escena de antes».
     scene_now: u64,
     scene_before: Option<u64>,
@@ -311,7 +322,7 @@ impl MainView {
             running_countdowns: Vec::new(),
             mouse_hook: None,
             mouse_learning: false,
-            scene_now: active_scene,
+            editing_overlay: false,            triggered: HashMap::new(),            trigger_watch: false,            scene_now: active_scene,
             scene_before: None,
             _subs: subs,
         };
@@ -533,7 +544,7 @@ impl MainView {
         self.engine.set_vertical(vertical.enabled.then_some((vertical.width, vertical.height)));
         if vertical.enabled {
             self.config.ensure_vertical_layouts();
-            self.engine.set_scene(self.config.active_scene());
+            self.push_program();
         }
         self.engine.set_preview_canvases(self.shown_canvases());
         self.drag = None;
@@ -688,7 +699,7 @@ impl MainView {
     pub fn show_chat_highlight(&mut self, highlight: Option<crate::config::ChatHighlight>, cx: &mut Context<Self>) {
         self.engine.set_chat_highlight(highlight.clone());
         let missing =
-            highlight.is_some() && !self.config.active_scene().sources.iter().any(|s| matches!(s.kind, SourceKind::Chat(_)));
+            highlight.is_some() && !self.program_sources().any(|s| matches!(s.kind, SourceKind::Chat(_)));
         self.chat_highlight = highlight;
         if missing {
             let selected = self.selected;
@@ -708,7 +719,7 @@ impl MainView {
         self.countdowns_on_shown();
         self.history.record(&self.config.scenes, self.config.active_scene, true);
         self.engine.set_scenes(&self.config.scenes);
-        self.engine.set_scene(self.config.active_scene());
+        self.push_program();
         self.sync_source_sliders(cx);
         self.dirty = true;
         cx.notify();
@@ -734,7 +745,7 @@ impl MainView {
         }
         self.history.patch(|source| source.sync_display(&displays));
         self.engine.set_scenes(&self.config.scenes);
-        self.engine.set_scene(self.config.active_scene());
+        self.push_program();
         self.dirty = true;
         cx.notify();
     }
@@ -773,8 +784,18 @@ impl MainView {
         // Un paso anterior a activar el lienzo vertical no tiene sus posiciones.
         self.config.ensure_vertical_layouts();
         let current = (self.config.active_scene, self.selected);
-        (self.config.active_scene, self.selected) =
-            history::focus_after(&prev, &self.config.scenes, current, step.active_scene);
+        let (active, selected) = history::focus_after(&prev, &self.config.scenes, current, step.active_scene);
+        let overlay = self.config.overlay().map(|o| (o.id, o.sources.iter().any(|s| Some(s.id) == selected)));
+        // La capa global nunca pasa a ser la escena activa: se vuelve a editarla.
+        if overlay.is_some_and(|(id, _)| id == active) {
+            self.editing_overlay = true;
+            self.selected = selected;
+        } else {
+            let in_overlay = overlay.is_some_and(|(_, has)| has) || selected.is_none();
+            self.editing_overlay &= active == current.0 && in_overlay;
+            (self.config.active_scene, self.selected) = (active, selected);
+        }
+        self.config.active_scene = self.config.active_scene().id;
         self.scene_changed(cx);
     }
 
@@ -786,7 +807,8 @@ impl MainView {
     fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.selected.filter(|_| self.target == EditTarget::Sources) {
             Some(id) => self.copy_source(id, window, cx),
-            None => self.copy_scene(self.config.active_scene, window, cx),
+            None if !self.editing_overlay => self.copy_scene(self.config.active_scene, window, cx),
+            None => {}
         }
     }
 
@@ -797,7 +819,7 @@ impl MainView {
 
     pub fn copy_source(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         // La fuente completa, con su posición en cada lienzo.
-        let Some(source) = self.config.active_scene().sources.iter().find(|s| s.id == id) else { return };
+        let Some(source) = self.program_sources().find(|s| s.id == id) else { return };
         self.set_clip(Clip::Source(source.clone()), window, cx);
     }
 
@@ -817,19 +839,22 @@ impl MainView {
     }
 
     fn paste_scene(&mut self, scene: &Scene, cx: &mut Context<Self>) {
-        let copy = clipboard::scene_for(&self.config.scenes, scene);
+        let mut copy = clipboard::scene_for(&self.config.scenes, scene);
+        copy.overlay = false;
         let at = self.config.scenes.iter().position(|s| s.id == self.config.active_scene).map_or(0, |ix| ix + 1);
+        let at = at.min(self.config.regular_scenes().count());
         self.config.active_scene = copy.id;
-        self.config.scenes.insert(at.min(self.config.scenes.len()), copy);
+        self.config.scenes.insert(at, copy);
         self.selected = None;
+        self.editing_overlay = false;
         self.target = EditTarget::Scenes;
         self.scene_changed(cx);
     }
 
     fn paste_source(&mut self, source: &Source, cx: &mut Context<Self>) {
-        let copy = clipboard::source_for(self.config.active_scene(), source);
+        let copy = clipboard::source_for(self.edit_scene(), source);
         self.selected = Some(copy.id);
-        self.config.active_scene_mut().sources.push(copy);
+        self.edit_scene_mut().sources.push(copy);
         self.target = EditTarget::Sources;
         self.scene_changed(cx);
     }
@@ -896,16 +921,160 @@ impl MainView {
     // ----- escenas -----
 
     fn select_scene(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.config.scenes.iter().any(|s| s.id == id && s.overlay) {
+            return self.edit_overlay(cx);
+        }
         if self.config.active_scene != id {
             self.config.active_scene = id;
             self.selected = None;
+            self.editing_overlay = false;
             self.scene_changed(cx);
+        } else if self.editing_overlay {
+            self.editing_overlay = false;
+            self.selected = None;
+            cx.notify();
         }
+    }
+
+    /// Pasa a editar la capa global (la crea si no existe). La escena en el
+    /// programa no cambia: la capa se ve encima de la que esté.
+    pub fn edit_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.editing_overlay {
+            return;
+        }
+        let created = self.config.overlay().is_none();
+        self.config.overlay_mut();
+        self.editing_overlay = true;
+        self.selected = None;
+        self.drag = None;
+        if created {
+            self.scene_changed(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// La escena cuyas fuentes se editan: la activa o la capa global.
+    pub fn edit_scene(&self) -> &Scene {
+        match self.config.overlay().filter(|_| self.editing_overlay) {
+            Some(overlay) => overlay,
+            None => self.config.active_scene(),
+        }
+    }
+
+    pub fn edit_scene_mut(&mut self) -> &mut Scene {
+        if self.editing_overlay { self.config.overlay_mut() } else { self.config.active_scene_mut() }
+    }
+
+    /// Las fuentes que salen por el programa: las de la escena activa y las de la capa global.
+    pub fn program_sources(&self) -> impl Iterator<Item = &Source> {
+        self.config.active_scene().sources.iter().chain(self.config.overlay().into_iter().flat_map(|o| &o.sources))
+    }
+
+    /// Manda al motor la escena activa con la capa global encima, con las
+    /// fuentes disparadas a la vista (y los vídeos disparados, sin bucle).
+    fn push_program(&self) {
+        let overlay = self.config.overlay();
+        if self.triggered.is_empty() {
+            return self.engine.set_program(self.config.active_scene(), overlay);
+        }
+        let fire = |scene: &Scene| {
+            let mut scene = scene.clone();
+            for source in scene.sources.iter_mut().filter(|s| self.triggered.contains_key(&s.id)) {
+                source.visible = true;
+                if let Some(vertical) = &mut source.vertical {
+                    vertical.visible = true;
+                }
+                if let SourceKind::Video { looping, .. } = &mut source.kind {
+                    *looping = false;
+                }
+            }
+            scene
+        };
+        self.engine.set_program(&fire(self.config.active_scene()), overlay.map(fire).as_ref());
+    }
+
+    /// ¿Se puede disparar? Cualquier fuente de la capa global, y los vídeos,
+    /// sonidos y GIF de las escenas.
+    pub fn can_trigger(&self, source: &Source) -> bool {
+        let media = match &source.kind {
+            SourceKind::Video { .. } => true,
+            SourceKind::Image { path } => crate::engine::capture::is_animated_image(path),
+            _ => false,
+        };
+        media || self.config.overlay().is_some_and(|o| o.sources.iter().any(|s| s.id == source.id))
+    }
+
+    pub fn is_triggered(&self, id: u64) -> bool {
+        self.triggered.contains_key(&id)
+    }
+
+    /// «Disparar»: la fuente aparece y empieza desde el principio. Un vídeo o
+    /// sonido se oculta solo al acabar; lo demás, pasados unos segundos (los de
+    /// la fuente o, si no los tiene, `TRIGGER_SECS`). Otra vez, mientras se ve, la reinicia.
+    pub fn trigger_source(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(source) = self.program_sources().find(|s| s.id == id).cloned() else { return };
+        let canvas_visible = source.visible || source.vertical.as_ref().is_some_and(|v| v.visible);
+        let restart = canvas_visible || self.triggered.contains_key(&id);
+        let until = match source.kind {
+            SourceKind::Video { .. } => None,
+            _ => Some(std::time::Instant::now() + Duration::from_secs_f32(TRIGGER_SECS)),
+        };
+        self.triggered.insert(id, until);
+        self.push_program();
+        if restart {
+            self.engine.restart_capture(&source.kind);
+        }
+        self.watch_triggers(cx);
+        cx.notify();
+    }
+
+    /// Mientras haya disparos, comprueba cada poco si alguno ha terminado.
+    fn watch_triggers(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.trigger_watch, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let active = this.update(cx, |this, cx| this.end_triggers(cx)).unwrap_or(false);
+                if !active {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Quita los disparos que han acabado. Devuelve si queda alguno.
+    fn end_triggers(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = std::time::Instant::now();
+        let ended: Vec<u64> = self
+            .triggered
+            .iter()
+            .filter(|(id, until)| match until {
+                Some(until) => now >= *until,
+                None => match self.program_sources().find(|s| s.id == **id).map(|s| &s.kind) {
+                    Some(SourceKind::Video { path, .. }) => self.engine.video_ended(path),
+                    _ => true,
+                },
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        if !ended.is_empty() {
+            for id in &ended {
+                self.triggered.remove(id);
+            }
+            self.push_program();
+            cx.notify();
+        }
+        self.trigger_watch = !self.triggered.is_empty();
+        self.trigger_watch
     }
 
     /// La siguiente de la lista (o la anterior, con `step` -1), dando la vuelta.
     pub(super) fn step_scene(&mut self, step: isize, cx: &mut Context<Self>) {
-        let scenes = &self.config.scenes;
+        let scenes: Vec<&Scene> = self.config.regular_scenes().collect();
         let current = scenes.iter().position(|s| s.id == self.config.active_scene);
         if let Some(i) = current {
             let next = (i as isize + step).rem_euclid(scenes.len() as isize) as usize;
@@ -935,10 +1104,7 @@ impl MainView {
     fn toggle_countdowns(&mut self, cx: &mut Context<Self>) {
         let now = now_ms();
         let countdowns: Vec<(u64, bool)> = self
-            .config
-            .active_scene()
-            .sources
-            .iter()
+            .program_sources()
             .filter_map(|s| match &s.kind {
                 SourceKind::Countdown(c) => Some((s.id, c.is_running(now))),
                 _ => None,
@@ -976,6 +1142,7 @@ impl MainView {
                     self.show_chat_highlight(None, cx);
                 }
             }
+            MouseAction::Trigger(id) => self.trigger_source(id, cx),
         }
     }
 
@@ -1050,17 +1217,20 @@ impl MainView {
     }
 
     /// Atajos ⌘1…⌘9.
-    fn select_scene_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(id) = self.config.scenes.get(index).map(|s| s.id) {
+    pub(super) fn select_scene_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        let id = self.config.regular_scenes().nth(index).map(|s| s.id);
+        if let Some(id) = id {
             self.select_scene(id, cx);
         }
     }
 
     pub fn add_scene(&mut self, cx: &mut Context<Self>) {
-        let scene = Scene::new(trf!("Escena {}", "Scene {}", self.config.scenes.len() + 1));
+        let count = self.config.regular_scenes().count();
+        let scene = Scene::new(trf!("Escena {}", "Scene {}", count + 1));
         self.config.active_scene = scene.id;
-        self.config.scenes.push(scene);
+        self.config.scenes.insert(count, scene);
         self.selected = None;
+        self.editing_overlay = false;
         self.scene_changed(cx);
     }
 
@@ -1072,21 +1242,24 @@ impl MainView {
             source.id = crate::config::new_id();
         }
         self.config.active_scene = copy.id;
-        self.config.scenes.push(copy);
+        let at = self.config.regular_scenes().count();
+        self.config.scenes.insert(at, copy);
         self.selected = None;
+        self.editing_overlay = false;
         self.scene_changed(cx);
     }
 
     fn delete_scene(&mut self, cx: &mut Context<Self>) {
-        if self.config.scenes.len() <= 1 {
+        if self.config.regular_scenes().count() <= 1 {
             return;
         }
         let id = self.config.active_scene;
-        if let Some(ix) = self.config.scenes.iter().position(|s| s.id == id) {
+        if let Some(ix) = self.config.scenes.iter().position(|s| s.id == id && !s.overlay) {
             self.config.scenes.remove(ix);
         }
-        if let Some(first) = self.config.scenes.first() {
-            self.config.active_scene = first.id;
+        let first = self.config.regular_scenes().next().map(|s| s.id);
+        if let Some(first) = first {
+            self.config.active_scene = first;
         }
         self.selected = None;
         self.scene_changed(cx);
@@ -1113,12 +1286,18 @@ impl MainView {
     /// visibilidad de ese lienzo).
     pub fn source(&self, id: u64) -> Option<Source> {
         let canvas = self.editing_canvas();
-        self.config.active_scene().sources.iter().find(|s| s.id == id).map(|s| s.view(canvas))
+        self.program_sources().find(|s| s.id == id).map(|s| s.view(canvas))
     }
 
     /// La fuente tal como está guardada (posición del lienzo principal).
     pub fn source_mut(&mut self, id: u64) -> Option<&mut Source> {
-        self.config.active_scene_mut().sources.iter_mut().find(|s| s.id == id)
+        let active = self.config.active_scene().id;
+        self.config
+            .scenes
+            .iter_mut()
+            .filter(|s| s.id == active || s.overlay)
+            .flat_map(|s| &mut s.sources)
+            .find(|s| s.id == id)
     }
 
     /// Edita la fuente tal como está en el lienzo que se edita: los cambios de
@@ -1137,15 +1316,20 @@ impl MainView {
 
     /// Vuelve a abrir la captura de una fuente (p. ej. recargar una página web).
     pub fn reload_source(&mut self, id: u64) {
-        if let Some(source) = self.config.active_scene().sources.iter().find(|s| s.id == id) {
+        if let Some(source) = self.program_sources().find(|s| s.id == id) {
             self.engine.restart_capture(&source.kind);
         }
     }
 
     pub fn add_source(&mut self, name: String, kind: SourceKind, cx: &mut Context<Self>) -> u64 {
         let source = self.config.new_source(name, kind);
+        self.add_prepared_source(source, cx)
+    }
+
+    /// Añade una fuente ya preparada (p. ej. oculta, para dispararla) a la escena que se edita.
+    pub fn add_prepared_source(&mut self, source: Source, cx: &mut Context<Self>) -> u64 {
         let id = source.id;
-        self.config.active_scene_mut().sources.push(source);
+        self.edit_scene_mut().sources.push(source);
         self.selected = Some(id);
         self.scene_changed(cx);
         id
@@ -1153,7 +1337,8 @@ impl MainView {
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.selected.take() {
-            self.config.active_scene_mut().sources.retain(|s| s.id != id);
+            self.edit_scene_mut().sources.retain(|s| s.id != id);
+            self.triggered.remove(&id);
             self.scene_changed(cx);
         }
     }
@@ -1162,14 +1347,14 @@ impl MainView {
     /// Suelta la fuente arrastrada `id` en el sitio de `onto` en la lista.
     fn drop_source(&mut self, id: u64, onto: u64, cx: &mut Context<Self>) {
         self.focus_source(id, cx);
-        if self.config.active_scene_mut().move_source(id, onto) {
+        if self.edit_scene_mut().move_source(id, onto) {
             self.scene_changed(cx);
         }
     }
 
     fn reorder_selected(&mut self, delta: i32, cx: &mut Context<Self>) {
         let Some(id) = self.selected else { return };
-        let sources = &mut self.config.active_scene_mut().sources;
+        let sources = &mut self.edit_scene_mut().sources;
         let Some(ix) = sources.iter().position(|s| s.id == id) else { return };
         let target = ix as i32 + delta;
         if target < 0 || target >= sources.len() as i32 {
@@ -1274,7 +1459,9 @@ impl MainView {
     /// pegadas no cuentan: antes no existían.
     fn countdowns_on_shown(&mut self) {
         let now = now_ms();
-        for source in &mut self.config.active_scene_mut().sources {
+        let active = self.config.active_scene().id;
+        let program = self.config.scenes.iter_mut().filter(|s| s.id == active || s.overlay).flat_map(|s| &mut s.sources);
+        for source in program {
             if let SourceKind::Countdown(c) = &mut source.kind
                 && source.visible
                 && self.countdowns_shown.get(&source.id) == Some(&false)
@@ -1345,7 +1532,7 @@ impl MainView {
         }
         // 2) Fuente bajo el cursor, de delante hacia atrás.
         let canvas = self.editing_canvas();
-        let hit = self.config.active_scene().sources.iter().rev().find_map(|source| {
+        let hit = self.edit_scene().sources.iter().rev().find_map(|source| {
             let l = source.layout(canvas);
             (l.visible && pos.0 >= l.x && pos.0 <= l.x + l.w && pos.1 >= l.y && pos.1 <= l.y + l.h)
                 .then_some((source.id, source.locked, (l.x, l.y, l.w, l.h), l.crop))
@@ -1381,10 +1568,7 @@ impl MainView {
         let editing = self.editing_canvas();
         let targets = superstream_core::snap::Targets::new(
             (cw, ch),
-            self.config
-                .active_scene()
-                .sources
-                .iter()
+            self.program_sources()
                 .filter(|s| s.id != drag.id)
                 .map(|s| s.layout(editing))
                 .filter(|l| l.visible)
@@ -1583,7 +1767,7 @@ impl MainView {
     /// señal, fuentes en negro o sin imagen y destinos activos sin clave.
     pub fn preflight(&self) -> Vec<String> {
         let mic_live = self.engine.mixer().mic.is_live();
-        let health = self.engine.frame_health(self.config.active_scene());
+        let health = self.engine.frame_health(&self.config.program_scene());
         preflight_problems(&self.config, mic_live, &health)
     }
 
@@ -2479,7 +2663,7 @@ impl PreviewView {
         let mut marks = Vec::new();
         for (canvas, rect) in self.rects(cx) {
             let k = f32::from(rect.size.width) / m.config.canvas_size(canvas).0.max(1) as f32;
-            for source in m.config.active_scene().sources.iter().filter(|s| s.kind.twitch_only()) {
+            for source in m.program_sources().filter(|s| s.kind.twitch_only()) {
                 let layout = source.layout(canvas);
                 if !layout.visible || layout.w < 1. || layout.h < 1. {
                     continue;
@@ -2558,11 +2742,11 @@ impl Render for PreviewView {
         let editing = m.editing_canvas();
         let canvas_size = m.config.canvas_size(editing);
         let canvases = m.shown_canvas_sizes();
-        let selection = m.selected.and_then(|id| m.config.active_scene().sources.iter().find(|s| s.id == id)).map(|source| {
+        let selection = m.selected.and_then(|id| m.edit_scene().sources.iter().find(|s| s.id == id)).map(|source| {
             let layout = source.layout(editing);
             ((layout.x, layout.y, layout.w, layout.h), layout.crop, source.locked)
         });
-        let empty = m.config.active_scene().sources.is_empty();
+        let empty = m.edit_scene().sources.is_empty();
         let guides = m.guides.clone();
         self.engine.preview_seen();
         let frames: ArrayVec<(Canvas, crate::engine::sys::PixelBuffer), 2> =
@@ -3200,7 +3384,12 @@ fn scene_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: 
         )
 }
 
-fn source_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: bool) -> PopupMenu {
+fn source_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: bool, can_trigger: bool) -> PopupMenu {
+    let menu = if can_trigger {
+        menu.item(menu_item(main, tr("Disparar", "Trigger"), move |m, _, cx| m.trigger_source(id, cx))).separator()
+    } else {
+        menu
+    };
     menu.item(menu_item(main, tr("Copiar fuente", "Copy source"), move |m, window, cx| m.copy_source(id, window, cx)).action(Box::new(CopyItem)))
         .item(menu_item(main, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
         .separator()
@@ -3232,7 +3421,7 @@ pub fn preflight_problems(config: &Config, mic_live: bool, health: &[(u64, Frame
             .into(),
         );
     }
-    let scene = config.active_scene();
+    let scene = config.program_scene();
     for (id, state) in health {
         let Some(source) = scene.sources.iter().find(|s| s.id == *id) else { continue };
         match state {
@@ -3328,6 +3517,7 @@ fn relayout_countdown(source: &mut Source, before: &Countdown, after: &Countdown
 
 fn source_icon(kind: &SourceKind) -> Icon {
     match kind {
+        SourceKind::Video { path, .. } if crate::config::is_audio_file(path) => AppIcon::Music.icon(),
         SourceKind::Display { .. } => AppIcon::Monitor.icon(),
         SourceKind::Window { .. } => AppIcon::Window.icon(),
         SourceKind::Camera { .. } => AppIcon::Camera.icon(),
@@ -3347,23 +3537,62 @@ impl Dock {
     fn scenes_panel(&self, m: &MainView, cx: &App) -> Div {
         let main = &self.main;
         let theme = cx.theme();
+        let overlay = m.editing_overlay;
+        let regular = m.config.regular_scenes().count();
         let actions = h_flex()
             .gap_0p5()
             .child(tool("scene-add", IconName::Plus, tr("Nueva escena", "New scene")).on_click(on(main, |m, _: &ClickEvent, _, cx| m.add_scene(cx))))
-            .child(tool("scene-dup", IconName::Copy, tr("Duplicar escena", "Duplicate scene")).on_click(on(main, |m, _: &ClickEvent, _, cx| m.duplicate_scene(cx))))
+            .child(
+                tool("scene-dup", IconName::Copy, tr("Duplicar escena", "Duplicate scene"))
+                    .disabled(overlay)
+                    .on_click(on(main, |m, _: &ClickEvent, _, cx| m.duplicate_scene(cx))),
+            )
             .child(
                 tool("scene-rename", AppIcon::Pencil.icon(), tr("Renombrar escena", "Rename scene"))
+                    .disabled(overlay)
                     .on_click(on(main, |m, _: &ClickEvent, window, cx| dialogs::rename_scene(m, window, cx))),
             )
             .child(
                 tool("scene-del", IconName::Delete, tr("Eliminar escena", "Delete scene"))
-                    .disabled(m.config.scenes.len() <= 1)
+                    .disabled(overlay || regular <= 1)
                     .on_click(on(main, |m, _: &ClickEvent, _, cx| m.delete_scene(cx))),
             );
         let can_paste = m.has_clip();
-        let can_delete = m.config.scenes.len() > 1;
-        let rows = m.config.scenes.iter().enumerate().map(|(ix, scene)| {
+        let can_delete = regular > 1;
+        // La capa global, fija arriba: se ve encima de todas las escenas.
+        let layer_count = m.config.overlay().map_or(0, |o| o.sources.len());
+        let overlay_row = h_flex()
+            .id("scene-overlay")
+            .debug_selector(|| "scene-overlay".into())
+            .h(px(30.))
+            .px_2()
+            .gap_2()
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .border_1()
+            .border_dashed()
+            .border_color(if overlay { palette::accent() } else { theme.border })
+            .when(overlay, |el| el.bg(palette::row_selected()))
+            .when(!overlay, |el| el.hover(|s| s.bg(palette::row_hover())))
+            .tooltip(|window, cx| {
+                Tooltip::new(tr(
+                    "Lo que pongas aquí se ve encima de todas las escenas y no se funde al cambiar de escena.",
+                    "Whatever you put here shows on top of every scene and stays put during transitions.",
+                ))
+                .build(window, cx)
+            })
+            .on_click(on(main, |m, _: &ClickEvent, _, cx| {
+                m.target = EditTarget::Scenes;
+                m.edit_overlay(cx);
+            }))
+            .child(AppIcon::Layers.icon().size_3p5().text_color(if overlay { palette::accent() } else { theme.muted_foreground }))
+            .child(div().flex_1().min_w_0().truncate().text_sm().child(tr("Capa global", "Global layer")))
+            .when(layer_count > 0, |el| {
+                el.child(div().text_xs().text_color(theme.muted_foreground).child(layer_count.to_string()))
+            });
+        let rows = m.config.regular_scenes().enumerate().map(|(ix, scene)| {
             let active = scene.id == m.config.active_scene;
+            let selected = active && !overlay;
             let id = scene.id;
             h_flex()
                 .id(("scene", ix))
@@ -3372,8 +3601,8 @@ impl Dock {
                 .gap_2()
                 .rounded(theme.radius)
                 .cursor_pointer()
-                .when(active, |el| el.bg(palette::row_selected()))
-                .when(!active, |el| el.hover(|s| s.bg(palette::row_hover())))
+                .when(selected, |el| el.bg(palette::row_selected()))
+                .when(!selected, |el| el.hover(|s| s.bg(palette::row_hover())))
                 .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.focus_scene(id, cx)))
                 .on_mouse_down(MouseButton::Right, on(main, move |m, _: &MouseDownEvent, _, cx| m.focus_scene(id, cx)))
                 .child(
@@ -3391,7 +3620,14 @@ impl Dock {
                     move |menu, _, _| scene_menu(menu, &weak, id, can_paste, can_delete)
                 })
         });
-        let list = v_flex().size_full().p_1().gap_0p5().overflow_y_scrollbar().children(rows);
+        let list = v_flex()
+            .size_full()
+            .p_1()
+            .gap_0p5()
+            .overflow_y_scrollbar()
+            .child(overlay_row)
+            .child(div().h(px(1.)).mx_1().my_0p5().bg(theme.border))
+            .children(rows);
         let body = div().id("scenes-list").size_full().child(list).context_menu({
             let weak = main.downgrade();
             move |menu, _, _| {
@@ -3435,6 +3671,7 @@ impl Dock {
                     .separator()
                     .item(item(tr("Imagen", "Image"), AppIcon::Image.icon(), dialogs::NewSource::Image))
                     .item(item(tr("Vídeo", "Video"), AppIcon::Film.icon(), dialogs::NewSource::Video))
+                    .item(item(tr("Sonido", "Sound"), AppIcon::Music.icon(), dialogs::NewSource::Sound))
                     .item(item(tr("Texto", "Text"), AppIcon::Type.icon(), dialogs::NewSource::Text))
                     .item(item("Color", Icon::new(IconName::Palette), dialogs::NewSource::Color))
                     .item(item(tr("Cuenta atrás", "Countdown"), AppIcon::Timer.icon(), dialogs::NewSource::Countdown))
@@ -3475,9 +3712,11 @@ impl Dock {
         // La lista muestra primero la fuente que queda delante.
         let now = now_ms();
         let editing = m.editing_canvas();
-        let rows = m.config.active_scene().sources.iter().rev().enumerate().map(|(ix, source)| {
+        let rows = m.edit_scene().sources.iter().rev().enumerate().map(|(ix, source)| {
             let id = source.id;
             let selected = m.selected == Some(id);
+            let can_trigger = m.can_trigger(source);
+            let firing = m.is_triggered(id);
             let visible = source.layout(editing).visible;
             let dim = if visible { theme.foreground } else { theme.muted_foreground };
             let countdown = match &source.kind {
@@ -3536,6 +3775,19 @@ impl Dock {
                             .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.countdown_reset(id, cx))),
                     )
                 })
+                .when(can_trigger, |el| {
+                    el.child(
+                        Button::new(("source-trigger", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(AppIcon::Zap.icon().when(firing, |i| i.text_color(palette::accent())))
+                            .tooltip(tr(
+                                "Disparar: aparece y empieza desde el principio; se oculta al acabar",
+                                "Trigger: shows it from the start; hides when it ends",
+                            ))
+                            .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.trigger_source(id, cx))),
+                    )
+                })
                 .child(
                     Button::new(("source-lock", ix))
                         .ghost()
@@ -3563,10 +3815,23 @@ impl Dock {
                 )
                 .context_menu({
                     let weak = main.downgrade();
-                    move |menu, _, _| source_menu(menu, &weak, id, can_paste)
+                    move |menu, _, _| source_menu(menu, &weak, id, can_paste, can_trigger)
                 })
         });
-        let list = v_flex().size_full().p_1().gap_0p5().overflow_y_scrollbar().children(rows);
+        let banner = m.editing_overlay.then(|| {
+            h_flex()
+                .px_2()
+                .py_1()
+                .mb_0p5()
+                .gap_1p5()
+                .rounded(theme.radius)
+                .bg(palette::accent().opacity(0.12))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(AppIcon::Layers.icon().size_3().text_color(palette::accent()))
+                .child(tr("Capa global: encima de todas las escenas", "Global layer: on top of every scene"))
+        });
+        let list = v_flex().size_full().p_1().gap_0p5().overflow_y_scrollbar().children(banner).children(rows);
         let body = div().id("sources-list").size_full().child(list).context_menu({
             let weak = main.downgrade();
             move |menu, _, _| menu.item(menu_item(&weak, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))

@@ -60,6 +60,7 @@ pub fn start_capture(
         CaptureKey::Video(path) => {
             Arc::new(media::VideoPlayer::start(path, slot, control.unwrap_or_default(), consuming.clone(), video.fps))
         }
+        CaptureKey::Animation(path) => Arc::new(media::AnimationPlayer::start(path, slot, consuming.clone())),
         CaptureKey::Browser(source) => Arc::new(browser::BrowserCapture::start(source, slot, consuming.clone())),
     }
 }

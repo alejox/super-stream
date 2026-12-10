@@ -846,11 +846,15 @@ impl Compositor {
                     });
                     continue;
                 }
-                SourceKind::Image { path } => {
-                    let loaded = self.file_image(source, path);
-                    self.seen_loaded_seq = self.cache.borrow().loaded_seq;
-                    loaded.map(|image| (LayerFrame::Raster(image), None))
-                }
+                SourceKind::Image { path } => match frame_for(index) {
+                    // Un GIF animado llega como captura; hasta su primer fotograma, la imagen fija.
+                    Some(live) => Some((LayerFrame::Live(live.frame), None)),
+                    None => {
+                        let loaded = self.file_image(source, path);
+                        self.seen_loaded_seq = self.cache.borrow().loaded_seq;
+                        loaded.map(|image| (LayerFrame::Raster(image), None))
+                    }
+                },
                 SourceKind::Text { text, size, rgb } => {
                     self.cached(source, ImageDetail::Static, |this| {
                         appkit_text(|| this.rasterize_card_pooled(&text_card(text, *size, *rgb)?))
@@ -1221,15 +1225,17 @@ impl Compositor {
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<(PixelBuffer, Option<PixelBuffer>)> {
-        let pending = self.submit_transition(first, second, opacity, target, preview_size)?;
+        let pending = self.submit_transition(first, second, opacity, &[], target, preview_size)?;
         self.complete_render(pending)
     }
 
+    /// `top` (la capa global) se pinta encima del resultado, sin fundirse.
     pub fn submit_transition(
         &mut self,
         first: &[Layer],
         second: Option<&[Layer]>,
         opacity: f32,
+        top: &[Layer],
         target: Target,
         preview_size: Option<(u32, u32)>,
     ) -> Option<PendingRender> {
@@ -1253,13 +1259,14 @@ impl Compositor {
             },
             None => None,
         };
-        let mut layers = arrayvec::ArrayVec::<Layer, 2>::new();
+        let mut layers = Vec::with_capacity(2 + top.len());
         let format = target.format();
         let first_opacity = if second_frame.is_some() { 1.0 } else { opacity };
         layers.push(self.full_canvas_layer(LayerContent::Rendered(first_planes, format), first_opacity));
         if let Some((_, planes)) = &second_frame {
             layers.push(self.full_canvas_layer(LayerContent::Rendered(planes.clone(), format), opacity));
         }
+        layers.extend(top.iter().cloned());
         self.commit_frame(&layers, target, preview_size, command)
     }
 

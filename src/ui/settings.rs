@@ -1147,15 +1147,28 @@ impl SettingsView {
         let m = main.read(cx);
         let bindings = m.config.mouse_buttons.clone();
         let learning = m.mouse_learning;
-        let scenes: Vec<(u64, String)> = m.config.scenes.iter().map(|s| (s.id, s.name.clone())).collect();
+        let scenes: Vec<(u64, String)> = m.config.regular_scenes().map(|s| (s.id, s.name.clone())).collect();
+        // Lo que se puede disparar: la capa global y los vídeos, sonidos y GIF de las escenas.
+        let triggers: Vec<(u64, String)> = m
+            .config
+            .scenes
+            .iter()
+            .flat_map(|s| &s.sources)
+            .filter(|s| m.can_trigger(s))
+            .map(|s| (s.id, s.name.clone()))
+            .collect();
         let cx: &App = cx;
         let theme = cx.theme();
         let rows = bindings.iter().map(|binding| {
             let button = binding.button;
             let mut options: Vec<(String, (i64, MouseAction))> =
-                mouse_actions(&scenes).into_iter().map(|(label, action)| (label, (button, action))).collect();
+                mouse_actions(&scenes, &triggers).into_iter().map(|(label, action)| (label, (button, action))).collect();
             if !options.iter().any(|(_, (_, a))| *a == binding.action) {
-                options.push((tr("Escena borrada (no hace nada)", "Deleted scene (does nothing)").into(), (button, binding.action)));
+                let gone = match binding.action {
+                    MouseAction::Trigger(_) => tr("Fuente borrada (no hace nada)", "Deleted source (does nothing)"),
+                    _ => tr("Escena borrada (no hace nada)", "Deleted scene (does nothing)"),
+                };
+                options.push((gone.into(), (button, binding.action)));
             }
             h_flex()
                 .gap_4()
@@ -1260,7 +1273,7 @@ fn mouse_button_name(button: i64) -> String {
 
 /// Lo que puede hacer un botón del ratón. Emitir y grabar se quedan fuera: un
 /// clic sin querer no debe cortar un directo.
-fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, MouseAction)> {
+fn mouse_actions(scenes: &[(u64, String)], triggers: &[(u64, String)]) -> Vec<(String, MouseAction)> {
     let mut out = vec![
         (tr("Escena siguiente", "Next scene").to_string(), MouseAction::NextScene),
         (tr("Escena anterior", "Previous scene").into(), MouseAction::PreviousScene),
@@ -1276,6 +1289,7 @@ fn mouse_actions(scenes: &[(u64, String)]) -> Vec<(String, MouseAction)> {
         ),
         (tr("Quitar el mensaje destacado del chat", "Clear the highlighted chat message").into(), MouseAction::ClearChatHighlight),
     ]);
+    out.extend(triggers.iter().map(|(id, name)| (trf!("Disparar «{name}»", "Trigger “{name}”"), MouseAction::Trigger(*id))));
     out
 }
 

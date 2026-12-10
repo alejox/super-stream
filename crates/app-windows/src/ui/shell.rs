@@ -61,7 +61,7 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let engine = Engine::start(config.active_scene().clone(), config.video.clone(), config.output.clone(), config.audio.clone());
+        let engine = Engine::start(config.program_scene(), config.video.clone(), config.output.clone(), config.audio.clone());
         let mic_volume = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01).default_value(config.audio.mic_volume));
         let system_volume = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01).default_value(config.audio.system_volume));
         let mut subscriptions = Vec::new();
@@ -120,7 +120,8 @@ impl Shell {
     }
 
     fn scene_changed(&mut self, cx: &mut Context<Self>) {
-        self.engine.send(Command::Scene(self.config.active_scene().clone()));
+        // La capa global (creada en macOS) se ve encima de la escena.
+        self.engine.send(Command::Scene(self.config.program_scene()));
         self.save();
         cx.notify();
     }
@@ -134,28 +135,30 @@ impl Shell {
     // ---------- Escenas ----------
 
     fn select_scene(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(scene) = self.config.scenes.get(index) {
-            self.config.active_scene = scene.id;
+        let id = self.config.regular_scenes().nth(index).map(|s| s.id);
+        if let Some(id) = id {
+            self.config.active_scene = id;
             self.selected_source = None;
             self.scene_changed(cx);
         }
     }
 
     fn add_scene(&mut self, cx: &mut Context<Self>) {
-        let n = self.config.scenes.len() + 1;
+        let count = self.config.regular_scenes().count();
+        let n = count + 1;
         let scene = Scene::new(trf!("Escena {n}", "Scene {n}"));
         self.config.active_scene = scene.id;
-        self.config.scenes.push(scene);
+        self.config.scenes.insert(count, scene);
         self.scene_changed(cx);
     }
 
     fn remove_scene(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.config.scenes.len() <= 1 {
+        if self.config.regular_scenes().count() <= 1 {
             return;
         }
-        self.config.scenes.retain(|s| s.id != id);
+        self.config.scenes.retain(|s| s.id != id || s.overlay);
         if self.config.active_scene == id {
-            self.config.active_scene = self.config.scenes[0].id;
+            self.config.active_scene = self.config.active_scene().id;
         }
         self.scene_changed(cx);
     }
@@ -413,8 +416,8 @@ impl Shell {
     fn render_scenes(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let active = self.config.active_scene;
-        let can_remove = self.config.scenes.len() > 1;
-        let rows = self.config.scenes.iter().enumerate().map(|(ix, scene)| {
+        let can_remove = self.config.regular_scenes().count() > 1;
+        let rows = self.config.regular_scenes().enumerate().map(|(ix, scene)| {
             let id = scene.id;
             let on = id == active;
             h_flex()

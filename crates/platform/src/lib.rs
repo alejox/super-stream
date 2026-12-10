@@ -18,6 +18,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod aac;
+pub mod animation;
 pub mod av;
 pub mod capture;
 pub mod cf;

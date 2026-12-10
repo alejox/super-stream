@@ -430,6 +430,37 @@ fn source_editing_flow(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn global_layer_is_edited_apart_and_never_becomes_the_active_scene(cx: &mut TestAppContext) {
+    let (_handle, main) = open(cx);
+    main.update(cx, |m, cx| {
+        let scene = m.config.active_scene().id;
+        let before = m.config.active_scene().sources.len();
+        m.edit_overlay(cx);
+        assert!(m.editing_overlay);
+        let id = m.add_source("Alerta".into(), SourceKind::Color { rgb: 0xff0000 }, cx);
+        // Va a la capa global, no a la escena, y sale por el programa encima de ella.
+        assert_eq!(m.config.active_scene().sources.len(), before);
+        assert_eq!(m.config.active_scene().id, scene);
+        assert!(m.config.overlay().is_some_and(|o| o.sources.iter().any(|s| s.id == id)));
+        assert_eq!(m.config.program_scene().sources.last().map(|s| s.id), Some(id));
+        assert!(m.can_trigger(&m.source(id).unwrap()));
+
+        // Ocultarla y dispararla la muestra un rato sin tocar la configuración.
+        m.edit_source(id, |s| s.visible = false);
+        m.trigger_source(id, cx);
+        assert!(m.is_triggered(id));
+        assert!(!m.source(id).unwrap().visible);
+
+        // Al deshacer, la escena activa sigue siendo la misma y se vuelve a la capa.
+        m.select_scene_index(0, cx);
+        assert!(!m.editing_overlay);
+        m.undo(cx);
+        assert_ne!(m.config.active_scene, m.config.overlay().unwrap().id);
+        m.engine.shutdown();
+    });
+}
+
+#[gpui_kit::test]
 fn stream_requires_a_configured_destination(cx: &mut TestAppContext) {
     let (handle, main) = open(cx);
     cx.update_window(handle, |_, window, cx| {

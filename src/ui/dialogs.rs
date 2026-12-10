@@ -43,6 +43,7 @@ pub enum NewSource {
     Chat,
     Browser,
     TwitchAlerts,
+    Sound,
 }
 
 /// Una opción del selector: título, detalle y la fuente que crearía.
@@ -137,6 +138,51 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
                     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(tr("Vídeo", "Video").into());
                     let kind = SourceKind::Video { path: path.to_string_lossy().to_string(), looping: true, muted: false };
                     m.add_source(name, kind, cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
+        NewSource::Sound => {
+            let paths = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(tr("Añadir sonido", "Add sound").into()),
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(Ok(Some(paths))) = paths.await else { return };
+                let Some(path) = paths.into_iter().next() else { return };
+                this.update_in(cx, |m, window, cx| {
+                    let path_str = path.to_string_lossy().to_string();
+                    if !crate::config::is_audio_file(&path_str) && !is_supported_video(&path) {
+                        window.push_notification(
+                            Notification::warning(tr(
+                                "Usa un MP3, M4A, AAC, WAV, AIFF o CAF.",
+                                "Use an MP3, M4A, AAC, WAV, AIFF or CAF file.",
+                            ))
+                            .title(tr("Formato de sonido no compatible", "Unsupported sound format")),
+                            cx,
+                        );
+                        return;
+                    }
+                    let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(tr("Sonido", "Sound").into());
+                    let kind = SourceKind::Video { path: path_str, looping: false, muted: false };
+                    // Oculto hasta dispararlo: no tiene imagen y sólo debe sonar cuando se pida.
+                    let mut source = m.config.new_source(name, kind);
+                    source.visible = false;
+                    if let Some(vertical) = &mut source.vertical {
+                        vertical.visible = false;
+                    }
+                    m.add_prepared_source(source, cx);
+                    window.push_notification(
+                        Notification::info(tr(
+                            "Pulsa ⚡ en la fuente para que suene.",
+                            "Press ⚡ on the source to play it.",
+                        ))
+                        .title(tr("Sonido añadido", "Sound added")),
+                        cx,
+                    );
                 })
                 .ok();
             })

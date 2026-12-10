@@ -75,6 +75,8 @@ pub enum AppIcon {
     Flame,
     Sparkles,
     Star,
+    Zap,
+    Music,
 }
 
 impl AppIcon {
@@ -118,6 +120,8 @@ impl AppIcon {
             AppIcon::Flame => "superstream/flame.svg",
             AppIcon::Sparkles => "superstream/sparkles.svg",
             AppIcon::Star => "superstream/star.svg",
+            AppIcon::Zap => "superstream/zap.svg",
+            AppIcon::Music => "superstream/music.svg",
         }
     }
 
@@ -138,7 +142,7 @@ const ICONS: &[(&str, &[u8])] = embedded_icons![
     "radio", "record", "pencil", "layers", "timer", "play", "pause", "rotate-ccw",
     "film", "message-square", "messages-square", "send", "log-in", "wrench", "badge-check", "monitor-up", "blend", "smartphone",
     "megaphone", "gift", "users", "flame", "sparkles", "star", "twitch", "hdmi-port", "headphones",
-    "sliders-vertical", "sliders-horizontal",
+    "sliders-vertical", "sliders-horizontal", "zap", "music",
 ];
 
 /// Logos oficiales a color (Simple Icons, CC0). Se pintan con `img()`, que

@@ -45,6 +45,8 @@ pub enum CaptureKey {
     Camera { device: String, resolution: Option<(u32, u32)>, millifps: Option<u32> },
     /// Archivo de vídeo (las fuentes con la misma ruta comparten reproducción).
     Video(String),
+    /// Imagen animada (GIF): se reproduce fotograma a fotograma, en bucle.
+    Animation(String),
     /// Página web: las fuentes con la misma URL, tamaño, fps y CSS comparten página.
     Browser(BrowserSource),
 }
@@ -62,10 +64,17 @@ impl CaptureKey {
                 millifps: mode.fps.map(crate::config::CameraMode::millifps),
             }),
             SourceKind::Video { path, .. } => Some(CaptureKey::Video(path.clone())),
+            SourceKind::Image { path } if is_animated_image(path) => Some(CaptureKey::Animation(path.clone())),
             SourceKind::Browser(browser) => Some(CaptureKey::Browser(browser.clone())),
             _ => None,
         }
     }
+}
+
+/// ¿Es un formato que puede traer animación? (Los GIF de una sola imagen se
+/// ven igual: su único fotograma se publica una vez.)
+pub fn is_animated_image(path: &str) -> bool {
+    std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))
 }
 
 /// Frames con PTS futuro que se retienen como mucho por captura.
