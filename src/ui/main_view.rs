@@ -372,6 +372,13 @@ impl MainView {
         }
     }
 
+    /// Escucha o no por los auriculares el audio de la capturadora `id`.
+    pub fn toggle_source_monitor(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(audio) = self.camera_audio_mut(id) else { return };
+        audio.monitor = !audio.monitor;
+        self.scene_changed(cx);
+    }
+
     /// Silencia o no el audio de la capturadora `id`.
     pub fn toggle_source_audio(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(audio) = self.camera_audio_mut(id) else { return };
@@ -2793,6 +2800,37 @@ impl Hold {
 /// saturación del micro y qué capturadoras tienen pista (y si llega señal).
 type MixerLive = (bool, bool, bool, [Option<(u64, bool)>; crate::engine::MAX_SOURCE_METERS]);
 
+/// Ancho de cada canal del mezclador en vertical.
+const MIXER_COLUMN_WIDTH: f32 = 104.;
+
+/// Acción de un botón del mezclador sobre el estado de la app.
+type MixerAction = Rc<dyn Fn(&mut MainView, &mut Context<MainView>)>;
+
+/// Un canal del mezclador (micro, sistema o el audio de una capturadora), para
+/// pintarlo en fila o en columna.
+struct MixerChannel {
+    /// Distingue los ids de sus botones.
+    n: usize,
+    name: SharedString,
+    /// Dispositivo (el selector del micro) o qué es.
+    detail: AnyElement,
+    enabled: bool,
+    muted: bool,
+    monitor: bool,
+    volume: f32,
+    live: bool,
+    clipping: bool,
+    /// Primer hueco de sus barras en `MeterSlots`.
+    slot: usize,
+    slider: Option<Entity<SliderState>>,
+    /// Icono con sonido y silenciado.
+    icons: (Icon, Icon),
+    mute: MixerAction,
+    monitor_toggle: MixerAction,
+    /// Sólo micro y sistema se pueden desactivar.
+    enable: Option<MixerAction>,
+}
+
 type MeterSlots = Rc<std::cell::RefCell<[Option<(Bounds<Pixels>, Bounds<Pixels>)>; meters::BARS]>>;
 
 /// Barra de estado: vista cacheada propia, que se repinta cada segundo (CPU,
@@ -3460,24 +3498,26 @@ impl Dock {
         panel("Fuentes", "Sources", actions, body, cx)
     }
 
-    /// Tramos de la escala de color de `meters::segments` hasta `db`, con opacidad `alpha`.
-    fn meter_scale(db: f32, alpha: f32) -> Div {
+    /// Tramos de la escala de color de `meters::segments` hasta `db`, con opacidad
+    /// `alpha`: de izquierda a derecha o, en `vertical`, de abajo arriba.
+    fn meter_scale(db: f32, alpha: f32, vertical: bool) -> Div {
         let segments = meters::segments(db);
         let last = segments.len().saturating_sub(1);
-        h_flex().size_full().children(segments.into_iter().enumerate().map(|(i, (width, from, to))| {
+        let scale = if vertical { div().flex().flex_col_reverse().size_full() } else { h_flex().size_full() };
+        scale.children(segments.into_iter().enumerate().map(|(i, (length, from, to))| {
             let (from, to) = (from.opacity(alpha), to.opacity(alpha));
+            let angle = if vertical { 0. } else { 90. };
             let fill: Background = if from == to {
                 from.into()
             } else {
-                linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
+                linear_gradient(angle, linear_color_stop(from, 0.), linear_color_stop(to, 1.))
             };
-            div()
-                .h_full()
-                .w(relative(width))
-                .flex_none()
-                .when(i == 0, |d| d.rounded_l_full())
-                .when(i == last, |d| d.rounded_r_full())
-                .bg(fill)
+            let segment = div().flex_none().bg(fill);
+            if vertical {
+                segment.w_full().h(relative(length)).when(i == 0, |d| d.rounded_b_full()).when(i == last, |d| d.rounded_t_full())
+            } else {
+                segment.h_full().w(relative(length)).when(i == 0, |d| d.rounded_l_full()).when(i == last, |d| d.rounded_r_full())
+            }
         }))
     }
 
@@ -3485,13 +3525,15 @@ impl Dock {
     /// el fondo deja ver tenue la escala de color (verde → amarillo → rojo según
     /// la zona de dB) y el nivel la pinta entera encima; desactivadas o en
     /// silencio, en gris. Aquí sólo se pinta la pista, que no cambia: el nivel
-    /// lo pinta `paint_meter_levels` en la posición que se anota aquí.
-    fn meter(&self, slot: usize, active: bool, cx: &App) -> Div {
+    /// lo pinta `paint_meter_levels` en la posición que se anota aquí. En
+    /// `vertical`, las barras van una al lado de la otra y crecen hacia arriba.
+    fn meter(&self, slot: usize, active: bool, vertical: bool, cx: &App) -> Div {
         let theme = cx.theme();
         let bar = |slot: usize| {
             let slots = self.meter_slots.clone();
-            let track = div().relative().h(px(4.)).w_full().rounded_full().bg(theme.muted).overflow_hidden();
-            track.when(active, |track| track.child(Self::meter_scale(0., 0.2))).child(
+            let track = div().relative().flex_none().rounded_full().bg(theme.muted).overflow_hidden();
+            let track = if vertical { track.w(px(4.)).h_full() } else { track.h(px(4.)).w_full() };
+            track.when(active, |track| track.child(Self::meter_scale(0., 0.2, vertical))).child(
                 canvas(
                     move |bounds, window, _| {
                         slots.borrow_mut()[slot] = Some((bounds, window.content_mask().bounds));
@@ -3504,53 +3546,11 @@ impl Dock {
                 .size_full(),
             )
         };
-        v_flex().gap(px(3.)).child(bar(slot)).child(bar(slot + 1))
-    }
-
-    /// Pista del mezclador con el audio de una capturadora: nombre de la fuente,
-    /// vúmetro, silencio y volumen, como en OBS.
-    fn source_channel(&self, m: &MainView, id: u64, live: bool, slot: usize, cx: &App) -> Div {
-        let theme = cx.theme();
-        let (name, audio) = m.camera_audio(id).map(|(n, a)| (n.to_owned(), a.clone())).unwrap_or_default();
-        let db = if audio.volume <= 0.001 { "-∞ dB".to_string() } else { format!("{:+.1} dB", 20. * audio.volume.log10()) };
-        let weak = self.main.downgrade();
-        v_flex()
-            .gap_1p5()
-            .px_3()
-            .py_2()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .min_w_0()
-                            .child(AppIcon::CaptureCard.icon().size_3p5().text_color(theme.muted_foreground))
-                            .child(div().text_sm().truncate().child(name))
-                            .when(!live, |el| {
-                                el.child(div().text_xs().text_color(theme.muted_foreground).child(tr("sin señal", "no signal")))
-                            }),
-                    )
-                    .child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(db)),
-            )
-            .child(self.meter(slot, !audio.muted, cx))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new(("mute-source", id as usize))
-                            .ghost()
-                            .xsmall()
-                            .icon(if audio.muted { AppIcon::VolumeOff.icon() } else { AppIcon::Volume.icon() })
-                            .when(audio.muted, |b| b.text_color(palette::live()))
-                            .tooltip(if audio.muted { tr("Activar sonido", "Unmute") } else { tr("Silenciar", "Mute") })
-                            .on_click(move |_, _, cx| {
-                                weak.update(cx, |m, cx| m.toggle_source_audio(id, cx)).ok();
-                            }),
-                    )
-                    .children(m.source_sliders.get(&id).map(|(slider, _)| div().flex_1().child(Slider::new(slider)))),
-            )
+        if vertical {
+            h_flex().h_full().gap(px(3.)).child(bar(slot)).child(bar(slot + 1))
+        } else {
+            v_flex().gap(px(3.)).child(bar(slot)).child(bar(slot + 1))
+        }
     }
 
     /// Selector del micrófono del mezclador. Los dispositivos se vuelven a listar al
@@ -3592,123 +3592,45 @@ impl Dock {
             })
     }
 
-    fn mixer_panel(&self, m: &MainView, cx: &App) -> Div {
-        let main = &self.main;
+    /// Canales del mezclador: micrófono, audio del sistema y el audio de cada
+    /// capturadora que suena (en el orden de sus vúmetros).
+    fn mixer_channels(&self, m: &MainView, cx: &App) -> Vec<MixerChannel> {
         let theme = cx.theme();
         let audio = &m.config.audio;
         let meters = self.meters.read(cx);
-        let channel = |id: &'static str,
-                       name: &'static str,
-                       source: AnyElement,
-                       enabled: bool,
-                       muted: bool,
-                       volume: f32,
-                       live: bool,
-                       clipping: bool,
-                       slot: usize,
-                       slider: &Entity<SliderState>,
-                       icons: (Icon, Icon),
-                       toggle: fn(&mut MainView),
-                       enable: fn(&mut MainView)| {
-            let db = if volume <= 0.001 { "-∞ dB".to_string() } else { format!("{:+.1} dB", 20. * volume.log10()) };
-            let state = if !enabled {
-                tr("desactivado", "disabled")
-            } else if live {
-                ""
-            } else {
-                tr("sin señal", "no signal")
-            };
-            // Lo que llega recortado del dispositivo no se puede reparar aquí.
-            let clipping = enabled && live && clipping;
-            v_flex()
-                .gap_1p5()
-                .px_3()
-                .py_2()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().text_sm().child(name))
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(state))
-                                .when(clipping, |el| {
-                                    el.child(
-                                        div()
-                                            .id((id, 2usize))
-                                            .text_xs()
-                                            .text_color(palette::live())
-                                            .child(tr("satura", "clipping"))
-                                            .tooltip(|window, cx| {
-                                                Tooltip::new(tr(
-                                                    "La señal ya llega recortada del micrófono o de la interfaz. \
-                                                     Baja su ganancia de entrada (o el volumen de entrada en \
-                                                     Ajustes del Sistema → Sonido) hasta que deje de aparecer.",
-                                                    "The signal is already clipped when it leaves the microphone \
-                                                     or the interface. Lower its input gain (or the input volume \
-                                                     in System Settings → Sound) until this goes away.",
-                                                ))
-                                                .build(window, cx)
-                                            }),
-                                    )
-                                }),
-                        )
-                        .when(!enabled, |el| {
-                            el.child(Button::new((id, 1usize)).xsmall().outline().label(tr("Activar", "Enable")).on_click(on(
-                                main,
-                                move |m, _: &ClickEvent, _, cx| {
-                                    enable(m);
-                                    m.audio_changed(cx);
-                                },
-                            )))
-                        })
-                        .when(enabled, |el| el.child(div().text_xs().text_color(theme.muted_foreground).child(db))),
-                )
-                .child(source)
-                .child(self.meter(slot, enabled && !muted, cx))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new(id)
-                                .ghost()
-                                .xsmall()
-                                .icon(if muted { icons.1 } else { icons.0 })
-                                .when(muted, |b| b.text_color(palette::live()))
-                                .tooltip(if muted { tr("Activar sonido", "Unmute") } else { tr("Silenciar", "Mute") })
-                                .on_click(on(main, move |m, _: &ClickEvent, _, cx| {
-                                    toggle(m);
-                                    m.audio_changed(cx);
-                                })),
-                        )
-                        .child(div().flex_1().child(Slider::new(slider).disabled(!enabled))),
-                )
-        };
-        let body = v_flex()
-            .size_full()
-            .overflow_y_scrollbar()
-            .child(channel(
-                "mute-mic",
-                tr("Micrófono", "Microphone"),
+        let mut channels = vec![
+            MixerChannel {
+                n: 0,
+                name: tr("Micrófono", "Microphone").into(),
                 // El selector sólo existe para localizar el desplegable en los tests de clic.
-                h_flex().min_w_0().debug_selector(|| "mixer-mic-device".into()).child(self.mic_device_menu(m)).into_any_element(),
-                audio.mic_enabled,
-                audio.mic_muted,
-                audio.mic_volume,
-                meters.mic_live,
-                meters.mic_clipping,
-                0,
-                &m.mic_slider,
-                (Icon::new(IconName::Mic), AppIcon::MicOff.icon()),
-                |m| m.config.audio.mic_muted = !m.config.audio.mic_muted,
-                |m| m.config.audio.mic_enabled = true,
-            ))
-            .child(div().h(px(1.)).mx_3().bg(theme.border))
-            .child(channel(
-                "mute-system",
-                tr("Audio del sistema", "System audio"),
+                detail: h_flex().min_w_0().max_w_full().debug_selector(|| "mixer-mic-device".into()).child(self.mic_device_menu(m)).into_any_element(),
+                enabled: audio.mic_enabled,
+                muted: audio.mic_muted,
+                monitor: audio.mic_monitor,
+                volume: audio.mic_volume,
+                live: meters.mic_live,
+                clipping: meters.mic_clipping,
+                slot: 0,
+                slider: Some(m.mic_slider.clone()),
+                icons: (Icon::new(IconName::Mic), AppIcon::MicOff.icon()),
+                mute: Rc::new(|m, cx| {
+                    m.config.audio.mic_muted = !m.config.audio.mic_muted;
+                    m.audio_changed(cx);
+                }),
+                monitor_toggle: Rc::new(|m, cx| {
+                    m.config.audio.mic_monitor = !m.config.audio.mic_monitor;
+                    m.audio_changed(cx);
+                }),
+                enable: Some(Rc::new(|m, cx| {
+                    m.config.audio.mic_enabled = true;
+                    m.audio_changed(cx);
+                })),
+            },
+            MixerChannel {
+                n: 1,
+                name: tr("Audio del sistema", "System audio").into(),
                 // No hay dispositivo que elegir: se captura la mezcla de todo el Mac.
-                div()
+                detail: div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .truncate()
@@ -3717,35 +3639,265 @@ impl Dock {
                         "Everything playing on the Mac (except Super Stream)",
                     ))
                     .into_any_element(),
-                audio.system_enabled,
-                audio.system_muted,
-                audio.system_volume,
-                meters.system_live,
-                false,
-                2,
-                &m.system_slider,
-                (AppIcon::Volume.icon(), AppIcon::VolumeOff.icon()),
-                |m| m.config.audio.system_muted = !m.config.audio.system_muted,
-                |m| m.config.audio.system_enabled = true,
-            ))
-            .children(meters.sources.iter().enumerate().filter_map(|(ix, source)| {
-                let (id, live) = (*source)?;
-                Some(
-                    v_flex()
-                        .child(div().h(px(1.)).mx_3().bg(theme.border))
-                        .child(self.source_channel(m, id, live, 6 + 2 * ix, cx)),
+                enabled: audio.system_enabled,
+                muted: audio.system_muted,
+                monitor: audio.system_monitor,
+                volume: audio.system_volume,
+                live: meters.system_live,
+                clipping: false,
+                slot: 2,
+                slider: Some(m.system_slider.clone()),
+                icons: (AppIcon::Volume.icon(), AppIcon::VolumeOff.icon()),
+                mute: Rc::new(|m, cx| {
+                    m.config.audio.system_muted = !m.config.audio.system_muted;
+                    m.audio_changed(cx);
+                }),
+                monitor_toggle: Rc::new(|m, cx| {
+                    m.config.audio.system_monitor = !m.config.audio.system_monitor;
+                    m.audio_changed(cx);
+                }),
+                enable: Some(Rc::new(|m, cx| {
+                    m.config.audio.system_enabled = true;
+                    m.audio_changed(cx);
+                })),
+            },
+        ];
+        for (ix, source) in meters.sources.iter().enumerate() {
+            let Some((id, live)) = *source else { continue };
+            let Some((name, audio)) = m.camera_audio(id) else { continue };
+            channels.push(MixerChannel {
+                n: 2 + ix,
+                name: name.to_owned().into(),
+                detail: h_flex()
+                    .gap_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(AppIcon::CaptureCard.icon().size_3().flex_none())
+                    .child(div().truncate().child(tr("Capturadora", "Capture card")))
+                    .into_any_element(),
+                enabled: true,
+                muted: audio.muted,
+                monitor: audio.monitor,
+                volume: audio.volume,
+                live,
+                clipping: false,
+                slot: 6 + 2 * ix,
+                slider: m.source_sliders.get(&id).map(|(slider, _)| slider.clone()),
+                icons: (AppIcon::Volume.icon(), AppIcon::VolumeOff.icon()),
+                mute: Rc::new(move |m, cx| m.toggle_source_audio(id, cx)),
+                monitor_toggle: Rc::new(move |m, cx| m.toggle_source_monitor(id, cx)),
+                enable: None,
+            });
+        }
+        channels
+    }
+
+    /// Silencio y monitoreo de un canal.
+    fn channel_buttons(&self, ch: &MixerChannel, cx: &App) -> [Button; 2] {
+        let weak = self.main.downgrade();
+        let click = |action: MixerAction| {
+            let weak = weak.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                weak.update(cx, |m, cx| action(m, cx)).ok();
+            }
+        };
+        let mute = Button::new(("mixer-mute", ch.n))
+            .ghost()
+            .xsmall()
+            .icon(if ch.muted { ch.icons.1.clone() } else { ch.icons.0.clone() })
+            .when(ch.muted, |b| b.text_color(palette::live()))
+            .tooltip(if ch.muted { tr("Activar sonido", "Unmute") } else { tr("Silenciar", "Mute") })
+            .disabled(!ch.enabled)
+            .on_click(click(ch.mute.clone()));
+        let monitor = Button::new(("mixer-monitor", ch.n))
+            .ghost()
+            .xsmall()
+            .icon(AppIcon::Headphones.icon())
+            .when(ch.monitor, |b| b.text_color(cx.theme().primary))
+            .tooltip(if ch.monitor {
+                tr("Dejar de escuchar por los auriculares", "Stop listening on headphones")
+            } else {
+                tr(
+                    "Monitorizar: escuchar por los auriculares (la salida del Mac) sin cambiar lo que se emite",
+                    "Monitor: listen on headphones (the Mac output) without changing what goes out",
                 )
-            }))
-            .child(div().h(px(1.)).mx_3().bg(theme.border))
+            })
+            .disabled(!ch.enabled)
+            .on_click(click(ch.monitor_toggle.clone()));
+        [mute, monitor]
+    }
+
+    fn enable_button(&self, ch: &MixerChannel) -> Option<Button> {
+        let enable = ch.enable.clone().filter(|_| !ch.enabled)?;
+        let weak = self.main.downgrade();
+        Some(Button::new(("mixer-enable", ch.n)).xsmall().outline().label(tr("Activar", "Enable")).on_click(move |_, _, cx| {
+            weak.update(cx, |m, cx| enable(m, cx)).ok();
+        }))
+    }
+
+    fn channel_state(ch: &MixerChannel) -> &'static str {
+        if !ch.enabled {
+            tr("desactivado", "disabled")
+        } else if ch.live {
+            ""
+        } else {
+            tr("sin señal", "no signal")
+        }
+    }
+
+    fn channel_db(volume: f32) -> String {
+        if volume <= 0.001 { "-∞ dB".to_string() } else { format!("{:+.1} dB", 20. * volume.log10()) }
+    }
+
+    /// Aviso de que la señal llega recortada del dispositivo.
+    fn clipping_badge(&self, ch: &MixerChannel) -> Option<Stateful<Div>> {
+        // Lo que llega recortado del dispositivo no se puede reparar aquí.
+        (ch.enabled && ch.live && ch.clipping).then(|| {
+            div()
+                .id(("mixer-clipping", ch.n))
+                .text_xs()
+                .text_color(palette::live())
+                .child(tr("satura", "clipping"))
+                .tooltip(|window, cx| {
+                    Tooltip::new(tr(
+                        "La señal ya llega recortada del micrófono o de la interfaz. \
+                         Baja su ganancia de entrada (o el volumen de entrada en \
+                         Ajustes del Sistema → Sonido) hasta que deje de aparecer.",
+                        "The signal is already clipped when it leaves the microphone \
+                         or the interface. Lower its input gain (or the input volume \
+                         in System Settings → Sound) until this goes away.",
+                    ))
+                    .build(window, cx)
+                })
+        })
+    }
+
+    /// Un canal en fila: nombre, dispositivo, vúmetro y, debajo, silencio,
+    /// monitoreo y volumen.
+    fn channel_row(&self, ch: MixerChannel, cx: &App) -> Div {
+        let theme = cx.theme();
+        let [mute, monitor] = self.channel_buttons(&ch, cx);
+        let enable = self.enable_button(&ch);
+        v_flex()
+            .gap_1p5()
+            .px_3()
+            .py_2()
             .child(
-                v_flex()
-                    .gap_1p5()
-                    .px_3()
-                    .py_2()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child(tr("Salida (máster)", "Output (master)")))
-                    .child(self.meter(4, true, cx)),
-            );
-        panel("Mezclador de audio", "Audio mixer", div(), body, cx)
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(ch.name.clone()))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(Self::channel_state(&ch)))
+                            .children(self.clipping_badge(&ch)),
+                    )
+                    .children(enable)
+                    .when(ch.enabled, |el| {
+                        el.child(div().flex_none().text_xs().text_color(theme.muted_foreground).child(Self::channel_db(ch.volume)))
+                    }),
+            )
+            .child(ch.detail)
+            .child(self.meter(ch.slot, ch.enabled && !ch.muted, false, cx))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(mute)
+                    .child(monitor)
+                    .children(ch.slider.map(|slider| div().flex_1().ml_1().child(Slider::new(&slider).disabled(!ch.enabled)))),
+            )
+    }
+
+    /// Un canal en columna, como en una mesa de mezclas: el fader y el vúmetro
+    /// de abajo arriba.
+    fn channel_column(&self, ch: MixerChannel, cx: &App) -> Div {
+        let theme = cx.theme();
+        let [mute, monitor] = self.channel_buttons(&ch, cx);
+        let enable = self.enable_button(&ch);
+        let state = Self::channel_state(&ch);
+        let clipping = self.clipping_badge(&ch);
+        v_flex()
+            .w(px(MIXER_COLUMN_WIDTH))
+            .flex_none()
+            .h_full()
+            .min_h_0()
+            .px_2()
+            .py_1p5()
+            .gap_1()
+            .border_r_1()
+            .border_color(theme.border)
+            .child(div().text_xs().font_semibold().truncate().child(ch.name.clone()))
+            .child(div().min_w_0().max_w_full().overflow_hidden().child(ch.detail))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if ch.enabled && state.is_empty() { Self::channel_db(ch.volume) } else { state.to_owned() })
+                    .children(clipping),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_2()
+                    .justify_center()
+                    .child(self.meter(ch.slot, ch.enabled && !ch.muted, true, cx))
+                    .children(ch.slider.map(|slider| Slider::new(&slider).vertical().h_full().disabled(!ch.enabled))),
+            )
+            .child(match enable {
+                Some(enable) => h_flex().justify_center().child(enable),
+                None => h_flex().justify_center().gap_1().child(mute).child(monitor),
+            })
+    }
+
+    fn mixer_panel(&self, m: &MainView, cx: &App) -> Div {
+        let theme = cx.theme();
+        let vertical = m.config.ui.mixer_vertical;
+        let channels = self.mixer_channels(m, cx);
+        let layout = Button::new("mixer-layout")
+            .ghost()
+            .xsmall()
+            .icon(if vertical { AppIcon::SlidersHorizontal.icon() } else { AppIcon::SlidersVertical.icon() })
+            .tooltip(if vertical { tr("Faders en horizontal", "Horizontal faders") } else { tr("Faders en vertical", "Vertical faders") })
+            .on_click(on(&self.main, |m, _: &ClickEvent, _, cx| {
+                m.config.ui.mixer_vertical = !m.config.ui.mixer_vertical;
+                m.settings_changed(cx);
+            }));
+        let master_label = || div().text_xs().text_color(theme.muted_foreground).child(tr("Salida (máster)", "Output (master)"));
+        let body = if vertical {
+            div().size_full().child(
+                h_flex()
+                    .id("mixer-columns")
+                    .size_full()
+                    .items_stretch()
+                    .overflow_x_scrollbar()
+                    .children(channels.into_iter().map(|ch| self.channel_column(ch, cx)))
+                    .child(
+                        v_flex()
+                            .w(px(MIXER_COLUMN_WIDTH))
+                            .flex_none()
+                            .h_full()
+                            .min_h_0()
+                            .px_2()
+                            .py_1p5()
+                            .gap_1()
+                            .child(div().text_xs().font_semibold().truncate().child(tr("Máster", "Master")))
+                            .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(tr("Salida", "Output")))
+                            .child(h_flex().flex_1().min_h_0().justify_center().child(self.meter(4, true, true, cx))),
+                    ),
+            )
+        } else {
+            let mut rows = v_flex().size_full().overflow_y_scrollbar();
+            for ch in channels {
+                rows = rows.child(self.channel_row(ch, cx)).child(div().h(px(1.)).mx_3().bg(theme.border));
+            }
+            div().size_full().child(rows.child(v_flex().gap_1p5().px_3().py_2().child(master_label()).child(self.meter(4, true, false, cx))))
+        };
+        panel("Mezclador de audio", "Audio mixer", layout, body, cx)
     }
 
     fn destination_row(&self, ix: usize, dest: &Destination, m: &MainView, cx: &App) -> Stateful<Div> {
@@ -4340,40 +4492,55 @@ fn paint_meter_levels(
     active: [Option<bool>; meters::BARS / 2],
     gray: Hsla,
 ) {
-    // `rounded_full`: radio de la mitad del lado menor.
-    let quad = |bounds: Bounds<Pixels>, background: Background, left: bool, right: bool| {
-        let r = bounds.size.width.min(bounds.size.height) / 2.;
-        let (l, r) = (if left { r } else { px(0.) }, if right { r } else { px(0.) });
-        fill(bounds, background).corner_radii(Corners { top_left: l, bottom_left: l, top_right: r, bottom_right: r })
-    };
     for (ix, slot) in slots.iter().enumerate() {
         let Some((track, visible)) = *slot else { continue };
         let Some(active) = active[ix / 2] else { continue };
-        let width = f32::from(track.size.width);
+        // Más alta que ancha: vertical, crece de abajo arriba.
+        let vertical = track.size.height > track.size.width;
+        let length = f32::from(if vertical { track.size.height } else { track.size.width });
+        // `rounded_full`: radio de la mitad del lado menor. `start`: el extremo
+        // donde empieza la barra (izquierda o abajo); `end`, el otro.
+        let quad = |bounds: Bounds<Pixels>, background: Background, start: bool, end: bool| {
+            let r = bounds.size.width.min(bounds.size.height) / 2.;
+            let (s, e) = (if start { r } else { px(0.) }, if end { r } else { px(0.) });
+            let corners = if vertical {
+                Corners { top_left: e, top_right: e, bottom_left: s, bottom_right: s }
+            } else {
+                Corners { top_left: s, bottom_left: s, top_right: e, bottom_right: e }
+            };
+            fill(bounds, background).corner_radii(corners)
+        };
+        // Tramo que empieza a `from` px del inicio y mide `len` px.
+        let piece = |from: f32, len: f32| {
+            if vertical {
+                let bottom = track.origin.y + track.size.height;
+                Bounds { origin: point(track.origin.x, bottom - px(from + len)), size: size(track.size.width, px(len)) }
+            } else {
+                Bounds { origin: point(track.origin.x + px(from), track.origin.y), size: size(px(len), track.size.height) }
+            }
+        };
         // La pista recorta su contenido (`overflow_hidden`), igual que la zona visible del panel.
         let mask = ContentMask { bounds: track.intersect(&visible) };
         window.with_content_mask(Some(mask), |window| {
             if !active {
-                let w = width * meters::fraction(db[ix]);
-                if w > 0. {
-                    let bounds = Bounds { origin: track.origin, size: size(px(w), track.size.height) };
-                    window.paint_quad(quad(bounds, gray.into(), true, true));
+                let len = length * meters::fraction(db[ix]);
+                if len > 0. {
+                    window.paint_quad(quad(piece(0., len), gray.into(), true, true));
                 }
                 return;
             }
             let segments = meters::segments(db[ix]);
             let last = segments.len().saturating_sub(1);
-            let mut x = track.origin.x;
+            let mut at = 0.;
             for (i, (fraction, from, to)) in segments.into_iter().enumerate() {
-                let w = px(width * fraction);
+                let len = length * fraction;
                 let background: Background = if from == to {
                     from.into()
                 } else {
-                    linear_gradient(90., linear_color_stop(from, 0.), linear_color_stop(to, 1.))
+                    linear_gradient(if vertical { 0. } else { 90. }, linear_color_stop(from, 0.), linear_color_stop(to, 1.))
                 };
-                let bounds = Bounds { origin: point(x, track.origin.y), size: size(w, track.size.height) };
-                window.paint_quad(quad(bounds, background, i == 0, i == last));
-                x += w;
+                window.paint_quad(quad(piece(at, len), background, i == 0, i == last));
+                at += len;
             }
         });
     }

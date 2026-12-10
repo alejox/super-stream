@@ -29,6 +29,7 @@ pub mod cv;
 pub mod input;
 pub mod iokit;
 pub mod metal;
+pub mod monitor;
 pub mod process;
 pub mod text;
 pub mod vision;

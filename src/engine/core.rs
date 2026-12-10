@@ -568,7 +568,10 @@ impl Inner {
             entry.source = source;
             entry.input.set_volume(audio.volume);
             entry.input.set_muted(audio.muted);
+            entry.input.set_monitor(audio.monitor);
         }
+        drop(running);
+        self.mixer.refresh_monitor();
     }
 
     /// Progreso de la transición en curso. Si acaba de terminar, la quita y
@@ -808,6 +811,9 @@ impl Engine {
         mixer.mic.set_voice_processing(audio.voice_processing);
         mixer.system.set_volume(audio.system_volume);
         mixer.system.set_muted(audio.system_muted);
+        mixer.mic.set_monitor(audio.mic_enabled && audio.mic_monitor);
+        mixer.system.set_monitor(audio.system_enabled && audio.system_monitor);
+        mixer.refresh_monitor();
         let mut sessions = self.inner.audio_sessions.lock();
         // Micrófono
         let want_mic = audio.mic_enabled.then(|| audio.mic_device.clone());

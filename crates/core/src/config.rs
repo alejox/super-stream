@@ -551,6 +551,10 @@ pub struct AudioSettings {
     pub system_enabled: bool,
     pub system_volume: f32,
     pub system_muted: bool,
+    /// Monitoreo: el micro / el audio del sistema suena también por la salida
+    /// del Mac (los auriculares), como «Monitorizar y emitir» en OBS.
+    pub mic_monitor: bool,
+    pub system_monitor: bool,
 }
 
 impl Default for AudioSettings {
@@ -566,6 +570,8 @@ impl Default for AudioSettings {
             system_enabled: false,
             system_volume: 1.0,
             system_muted: false,
+            mic_monitor: false,
+            system_monitor: false,
         }
     }
 }
@@ -869,11 +875,14 @@ pub struct CameraAudio {
     /// Ganancia lineal (1 = 0 dB), como la del micrófono.
     pub volume: f32,
     pub muted: bool,
+    /// Suena también por la salida del Mac (los auriculares): para oír la
+    /// consola mientras se juega.
+    pub monitor: bool,
 }
 
 impl Default for CameraAudio {
     fn default() -> Self {
-        Self { device_id: None, volume: 1.0, muted: false }
+        Self { device_id: None, volume: 1.0, muted: false, monitor: false }
     }
 }
 
@@ -1809,6 +1818,9 @@ pub struct UiSettings {
     pub dock_columns: Vec<f32>,
     /// Altura (px) del panel inferior, sin la barra de estado. 0: la de por defecto.
     pub dock_height: f32,
+    /// Faders del mezclador en vertical (columnas, como una mesa de mezclas) en
+    /// lugar de en horizontal (filas).
+    pub mixer_vertical: bool,
     /// Panel lateral de Twitch (chat e información del stream) visible.
     pub twitch_panel: bool,
     /// Pasos del 10 % que se ha agrandado (o reducido) la letra del chat.
@@ -2518,7 +2530,7 @@ mod canvas_tests {
         let with_audio = SourceKind::Camera {
             device_id: "cap".into(),
             mode: CameraMode::default(),
-            audio: CameraAudio { device_id: Some("cap-audio".into()), volume: 0.5, muted: true },
+            audio: CameraAudio { device_id: Some("cap-audio".into()), volume: 0.5, muted: true, monitor: true },
         };
         let json = serde_json::to_string(&with_audio).unwrap();
         assert_eq!(serde_json::from_str::<SourceKind>(&json).unwrap(), with_audio);
