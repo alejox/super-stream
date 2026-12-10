@@ -1346,6 +1346,48 @@ mod tests {
         assert!(main.read_with(cx, |m, _| m.chat_highlight.is_none()));
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
 
+        // Filtros: los bots y los comandos no entran; ocultar a un usuario quita
+        // sus mensajes y lo guarda en los filtros.
+        let message = |author: &str, text: &str| {
+            super::chat::Line::Message(super::chat::Message {
+                platform: Platform::Twitch,
+                id: format!("{author}:{text}"),
+                author: author.into(),
+                name: author.into(),
+                color: None,
+                text: text.into(),
+                action: false,
+                badges: Vec::new(),
+                label: None,
+                super_chat: None,
+                emotes: Vec::new(),
+                avatar: None,
+            })
+        };
+        // (El historial está lleno: se cuentan sólo los mensajes de estos autores.)
+        let count = |chat: &Entity<super::chat::Chat>, cx: &mut TestAppContext| {
+            chat.read_with(cx, |c, _| {
+                c.lines()
+                    .iter()
+                    .filter(|l| matches!(&l.line, super::chat::Line::Message(m) if ["nightbot", "pepe", "ana"].contains(&m.author.as_str())))
+                    .count()
+            })
+        };
+        chat.update(cx, |c, cx| {
+            c.push_batch([message("nightbot", "sígueme"), message("pepe", "!discord"), message("pepe", "hola"), message("ana", "hey")], cx)
+        });
+        assert_eq!(count(&chat, cx), 2);
+        chat.update(cx, |c, cx| c.hide_author(Platform::Twitch, "pepe", "pepe", cx));
+        cx.run_until_parked();
+        assert_eq!(count(&chat, cx), 1);
+        assert!(main.read_with(cx, |m, _| m.config.chat.hides_user("pepe", "")));
+        chat.update(cx, |c, cx| c.push(message("pepe", "otra vez"), cx));
+        assert_eq!(count(&chat, cx), 1);
+        let ana = chat.read_with(cx, |c, _| c.lines().back().unwrap().key);
+        chat.update(cx, |c, cx| c.hide_where(|l| l.key == ana, cx));
+        assert_eq!(count(&chat, cx), 0);
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+
         // El formulario se rellena con la información del canal de Twitch.
         panel.read_with(cx, |p, cx| {
             assert_eq!(p.title.read(cx).value().as_ref(), "Programando Super Stream");

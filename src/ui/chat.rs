@@ -4,9 +4,10 @@
 use super::main_view::MainView;
 use super::twitch::Twitch;
 use super::{AppIcon, palette};
-use crate::config::{ChatHighlight, ChatMessage, Platform, UiSettings};
+use crate::config::{ChatHighlight, ChatMessage, ChatSettings, Config, Platform};
 use crate::engine::Engine;
 use crate::i18n::tr;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
@@ -147,10 +148,15 @@ pub struct Chat {
     twitch_badges: bool,
     /// Alertas para las fuentes «Alertas de Twitch».
     twitch_alerts: twitch_alerts::AlertQueue,
+    /// Filtros (ver `Config::chat`).
+    settings: ChatSettings,
+    /// Emotes de 7TV, BetterTTV y FrankerFaceZ del canal de Twitch: nombre → URL.
+    twitch_extra_emotes: Arc<HashMap<String, String>>,
 }
 
 impl Chat {
-    pub fn new(main: WeakEntity<MainView>, engine: Engine, ui: &UiSettings, cx: &mut Context<Self>) -> Self {
+    pub fn new(main: WeakEntity<MainView>, engine: Engine, config: &Config, cx: &mut Context<Self>) -> Self {
+        let ui = &config.ui;
         Self {
             main,
             engine,
@@ -165,10 +171,21 @@ impl Chat {
             zoom: ui.chat_zoom,
             twitch_badges: ui.twitch_badges,
             twitch_alerts: Default::default(),
+            settings: config.chat.clone(),
+            twitch_extra_emotes: Default::default(),
         }
     }
 
-    pub fn set_look(&mut self, ui: &UiSettings, cx: &mut Context<Self>) {
+    /// Los filtros valen para los mensajes que llegan a partir de ahora.
+    pub fn set_settings(&mut self, settings: &ChatSettings) {
+        self.settings = settings.clone();
+    }
+
+    pub fn set_twitch_extra_emotes(&mut self, emotes: HashMap<String, String>) {
+        self.twitch_extra_emotes = Arc::new(emotes);
+    }
+
+    pub fn set_look(&mut self, ui: &crate::config::UiSettings, cx: &mut Context<Self>) {
         self.zoom = ui.chat_zoom;
         self.twitch_badges = ui.twitch_badges;
         self.scroller.update(cx, |s, cx| s.remeasure(cx));
@@ -201,8 +218,23 @@ impl Chat {
     /// único `notify` (evita O(N) re-mediciones y notificaciones en raids).
     pub fn push_batch(&mut self, incoming: impl IntoIterator<Item = Line>, cx: &mut Context<Self>) {
         let mut added = 0usize;
-        for line in incoming {
-            if let Line::Message(message) = &line {
+        for mut line in incoming {
+            if let Line::Message(message) = &mut line {
+                let special = message.label.is_some() || message.super_chat.is_some();
+                if !special && self.settings.hides(&message.author, &message.name, &message.text) {
+                    continue;
+                }
+                if message.platform == Platform::Twitch
+                    && self.settings.third_party_emotes
+                    && !self.twitch_extra_emotes.is_empty()
+                {
+                    let extra = &self.twitch_extra_emotes;
+                    let native = std::mem::take(&mut message.emotes).into_iter().map(|e| (e.range, e.url)).collect();
+                    message.emotes = crate::twitch::third_party::merge(&message.text, native, |word| extra.get(word).cloned())
+                        .into_iter()
+                        .map(|(range, url)| Emote { range, url })
+                        .collect();
+                }
                 for emote in &message.emotes {
                     self.load_picture(&emote.url, cx);
                 }
@@ -285,6 +317,45 @@ impl Chat {
         });
         self.update_feeds();
         cx.notify();
+    }
+
+    /// Quita las líneas que cumplen `matches` (sólo en Super Stream: no toca la
+    /// plataforma), también del directo y de las fuentes «Chat».
+    pub fn hide_where(&mut self, matches: impl Fn(&ChatLine) -> bool, cx: &mut Context<Self>) {
+        let removed: Vec<(usize, u64)> =
+            self.lines.iter().enumerate().filter(|(_, line)| matches(line)).map(|(ix, line)| (ix, line.key)).collect();
+        if removed.is_empty() {
+            return;
+        }
+        let keys: Vec<u64> = removed.iter().map(|(_, key)| *key).collect();
+        self.lines.retain(|line| !keys.contains(&line.key));
+        self.alerts.retain(|(key, _)| !keys.contains(key));
+        if self.on_stream.is_some_and(|key| keys.contains(&key)) {
+            self.hide_on_stream(cx);
+        }
+        self.scroller.update(cx, |s, cx| {
+            for (ix, _) in removed.iter().rev() {
+                s.splice(*ix..*ix + 1, 0, cx);
+            }
+        });
+        self.update_feeds();
+        cx.notify();
+    }
+
+    /// «Ocultar usuario»: lo añade a los filtros y quita sus mensajes.
+    pub fn hide_author(&mut self, platform: Platform, author: &str, name: &str, cx: &mut Context<Self>) {
+        // En YouTube `author` es el id del canal: en los filtros se guarda el nombre.
+        let user = if platform == Platform::Twitch { author } else { name };
+        if let Some(main) = self.main.upgrade() {
+            let user = user.to_string();
+            // Puede llegar en plena actualización de `MainView`: se le pasa después.
+            cx.defer(move |cx| {
+                main.update(cx, |m, cx| m.hide_chat_user(&user, cx));
+            });
+        }
+        self.settings.hide_user(user);
+        let author = author.to_string();
+        self.hide_where(|line| matches!(&line.line, Line::Message(m) if m.platform == platform && m.author == author), cx);
     }
 
     /// Quita los mensajes de una plataforma (al desconectarla).
@@ -764,8 +835,9 @@ pub fn chat_line(chat: &Chat, line: &ChatLine, twitch: &Twitch, handle: WeakEnti
                 })
                 .child(message_text(chat, message, line.deleted, muted)),
         );
+    let menu = line_menu(message, key, on_stream, can_show, handle.clone());
     if !can_show {
-        return row.into_any_element();
+        return row.context_menu(menu).into_any_element();
     }
     row.pr(px(22.))
         .cursor_pointer()
@@ -794,7 +866,47 @@ pub fn chat_line(chat: &Chat, line: &ChatLine, twitch: &Twitch, handle: WeakEnti
                         }),
                 ),
         )
+        .context_menu(menu)
         .into_any_element()
+}
+
+/// Clic derecho en un mensaje: destacarlo, ocultarlo (sólo en Super Stream) o copiarlo.
+fn line_menu(
+    message: &Message,
+    key: u64,
+    on_stream: bool,
+    can_show: bool,
+    handle: WeakEntity<Chat>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    let (platform, author, name, text) = (message.platform, message.author.clone(), message.name.clone(), message.text.clone());
+    move |menu, _, _| {
+        let chat = |f: fn(&mut Chat, u64, &mut Context<Chat>)| {
+            let handle = handle.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                handle.update(cx, |c, cx| f(c, key, cx)).ok();
+            }
+        };
+        let copy = |value: &String| {
+            let value = value.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(value.clone()))
+        };
+        let hide_user = {
+            let (handle, author, name) = (handle.clone(), author.clone(), name.clone());
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                handle.update(cx, |c, cx| c.hide_author(platform, &author, &name, cx)).ok();
+            }
+        };
+        let show = if on_stream { tr("Quitar del directo", "Remove from stream") } else { tr("Destacar en el directo", "Show on stream") };
+        menu.item(PopupMenuItem::new(show).disabled(!can_show).on_click(chat(|c, key, cx| c.toggle_on_stream(key, cx))))
+            .separator()
+            .item(PopupMenuItem::new(tr("Ocultar mensaje", "Hide message")).on_click(chat(|c, key, cx| {
+                c.hide_where(|line| line.key == key, cx)
+            })))
+            .item(PopupMenuItem::new(trf!("Ocultar a {}", "Hide {}", name)).on_click(hide_user))
+            .separator()
+            .item(PopupMenuItem::new(tr("Copiar mensaje", "Copy message")).disabled(text.trim().is_empty()).on_click(copy(&text)))
+            .item(PopupMenuItem::new(tr("Copiar nombre", "Copy name")).on_click(copy(&name)))
+    }
 }
 
 /// Aviso del moderador fijado sobre el chat. Un clic en cualquier punto lo descarta.

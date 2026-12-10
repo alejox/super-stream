@@ -773,6 +773,18 @@ impl Twitch {
     fn load_badges(&mut self, cx: &mut Context<Self>) {
         let (Some(client), Some(user)) = (self.client.clone(), self.user.clone()) else { return };
         let session = self.session;
+        let extra_user = user.id.clone();
+        cx.spawn(async move |this, cx| {
+            let emotes = blocking(move || Ok(crate::twitch::third_party::emotes(&extra_user))).await.unwrap_or_default();
+            this.update(cx, |this, cx| {
+                if this.session == session {
+                    log::info!("Twitch: {} emotes de 7TV, BTTV y FFZ", emotes.len());
+                    this.chat.update(cx, |c, _| c.set_twitch_extra_emotes(emotes));
+                }
+            })
+            .ok();
+        })
+        .detach();
         let (emote_client, emote_user) = (client.clone(), user.id.clone());
         cx.spawn(async move |this, cx| match blocking(move || emote_client.emotes(&emote_user)).await {
             Ok(emotes) => {

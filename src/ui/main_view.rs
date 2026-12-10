@@ -288,7 +288,7 @@ impl MainView {
         let history = History::new(&config.scenes, config.active_scene);
         let countdowns_shown = countdowns_shown(&config);
         let weak = cx.weak_entity();
-        let chat = cx.new(|cx| Chat::new(weak.clone(), engine.clone(), &config.ui, cx));
+        let chat = cx.new(|cx| Chat::new(weak.clone(), engine.clone(), &config, cx));
         let twitch = cx.new(|_| Twitch::new(weak.clone(), chat.clone()));
         let youtube = cx.new(|_| YouTube::new(weak, chat.clone()));
         let ticker = cx.new(|_| Ticker);
@@ -699,6 +699,19 @@ impl MainView {
     pub fn zoom_chat(&mut self, steps: i32, cx: &mut Context<Self>) {
         self.config.ui.chat_zoom = (self.config.ui.chat_zoom + steps).clamp(-3, 10);
         self.chat_look_changed(cx);
+    }
+
+    /// Tras cambiar los filtros o los emotes del chat en `config.chat`.
+    pub fn chat_settings_changed(&mut self, cx: &mut Context<Self>) {
+        let settings = self.config.chat.clone();
+        self.chat.update(cx, |c, _| c.set_settings(&settings));
+        self.settings_changed(cx);
+    }
+
+    /// «Ocultar usuario» desde el chat (que ya ha quitado sus mensajes).
+    pub fn hide_chat_user(&mut self, user: &str, cx: &mut Context<Self>) {
+        self.config.chat.hide_user(user);
+        self.settings_changed(cx);
     }
 
     /// Tras cambiar el aspecto del chat en `config.ui`.

@@ -1776,6 +1776,102 @@ pub struct Config {
     pub mouse_buttons: Vec<MouseBinding>,
     /// Qué fuentes se disparan con cada evento del directo (suscripción, raid…).
     pub event_actions: Vec<EventAction>,
+    /// Filtros y emotes del chat combinado.
+    pub chat: ChatSettings,
+}
+
+/// Bots habituales: sus mensajes se ocultan de serie.
+pub const KNOWN_BOTS: [&str; 7] = ["nightbot", "streamelements", "streamlabs", "moobot", "fossabot", "wizebot", "botrix"];
+
+/// Qué mensajes del chat se ocultan y qué emotes se reconocen. Las suscripciones,
+/// Super Chats, bits y regalos se muestran siempre.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatSettings {
+    /// Usuarios ocultos: login o nombre visible, sin distinguir mayúsculas.
+    pub hidden_users: Vec<String>,
+    /// Oculta los mensajes que empiezan por «!» (comandos de bots).
+    pub hide_commands: bool,
+    /// Palabras o frases: se compara la palabra entera, sin mayúsculas ni tildes.
+    pub blocked_words: Vec<String>,
+    /// Emotes de 7TV, BetterTTV y FrankerFaceZ en el chat de Twitch.
+    pub third_party_emotes: bool,
+}
+
+impl Default for ChatSettings {
+    fn default() -> Self {
+        Self {
+            hidden_users: KNOWN_BOTS.iter().map(|b| b.to_string()).collect(),
+            hide_commands: true,
+            blocked_words: Vec::new(),
+            third_party_emotes: true,
+        }
+    }
+}
+
+impl ChatSettings {
+    /// Si se oculta un mensaje normal (no un aviso de pago ni de suscripción).
+    pub fn hides(&self, login: &str, name: &str, text: &str) -> bool {
+        self.hides_user(login, name) || self.hides_text(text)
+    }
+
+    pub fn hides_user(&self, login: &str, name: &str) -> bool {
+        let norm = |user: &str| fold(user.trim().trim_start_matches('@'));
+        let (login, name) = (norm(login), norm(name));
+        self.hidden_users.iter().map(|user| norm(user)).any(|user| !user.is_empty() && (user == login || user == name))
+    }
+
+    pub fn hides_text(&self, text: &str) -> bool {
+        if self.hide_commands && text.trim_start().starts_with('!') {
+            return true;
+        }
+        if self.blocked_words.iter().all(|w| w.trim().is_empty()) {
+            return false;
+        }
+        let words = fold_words(text);
+        self.blocked_words.iter().any(|blocked| {
+            let blocked = fold_words(blocked);
+            !blocked.is_empty() && words.windows(blocked.len()).any(|w| w == blocked.as_slice())
+        })
+    }
+
+    /// Añade a los usuarios ocultos los bots conocidos que falten.
+    pub fn add_known_bots(&mut self) {
+        for bot in KNOWN_BOTS {
+            if !self.hides_user(bot, bot) {
+                self.hidden_users.push(bot.to_string());
+            }
+        }
+    }
+
+    /// Oculta a un usuario (si no lo estaba ya).
+    pub fn hide_user(&mut self, user: &str) {
+        let user = user.trim();
+        if !user.is_empty() && !self.hides_user(user, user) {
+            self.hidden_users.push(user.to_string());
+        }
+    }
+}
+
+/// En minúsculas y sin tildes, para comparar como lo haría una persona.
+pub fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ç' => 'c',
+            c => c,
+        })
+        .collect()
+}
+
+/// Las palabras de `text`, normalizadas con `fold`.
+fn fold_words(text: &str) -> Vec<String> {
+    fold(text).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect()
 }
 
 /// Un evento del directo que puede disparar fuentes.
@@ -2019,6 +2115,7 @@ impl Default for Config {
             youtube_client: YouTubeClient::default(),
             mouse_buttons: Vec::new(),
             event_actions: Vec::new(),
+            chat: ChatSettings::default(),
         }
     }
 }
@@ -2846,6 +2943,27 @@ mod countdown_tests {
         assert_eq!(shown(true, false), CountdownState::Running { ends_at_ms: 5_000 }, "reanuda");
         assert_eq!(shown(false, true), CountdownState::Stopped);
         assert_eq!(shown(false, false), paused);
+    }
+
+    #[core::prelude::v1::test]
+    fn chat_filters_hide_bots_commands_and_whole_words() {
+        let mut chat = ChatSettings::default();
+        assert!(chat.hides("nightbot", "Nightbot", "hola"));
+        assert!(chat.hides("viewer", "Viewer", "  !discord"));
+        assert!(!chat.hides("viewer", "Viewer", "hola ¡qué tal!"));
+        chat.blocked_words = vec!["tonto".into(), "muy feo".into()];
+        assert!(chat.hides_text("eres TÓNTO, jaja"));
+        assert!(!chat.hides_text("qué tontería"));
+        assert!(chat.hides_text("es MUY  feo"));
+        assert!(!chat.hides_text("muy bonito, nada feo"));
+        chat.hide_user("@Troll");
+        assert!(chat.hides_user("troll", "x"));
+        chat.hide_user("troll");
+        assert_eq!(chat.hidden_users.iter().filter(|u| fold(u).contains("troll")).count(), 1);
+        chat.hidden_users.clear();
+        chat.add_known_bots();
+        assert_eq!(chat.hidden_users.len(), KNOWN_BOTS.len());
+        assert!(!chat.hides_user("", ""));
     }
 
     #[core::prelude::v1::test]

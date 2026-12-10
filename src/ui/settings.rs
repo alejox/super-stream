@@ -38,6 +38,9 @@ pub struct SettingsView {
     record_dir: Entity<InputState>,
     /// Cliente OAuth de YouTube: Client ID y secreto.
     youtube_client: [Entity<InputState>; 2],
+    /// Filtros del chat: usuarios ocultos y palabras bloqueadas (separados por comas).
+    chat_users: Entity<InputState>,
+    chat_words: Entity<InputState>,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
     _subs: Vec<Subscription>,
@@ -102,7 +105,7 @@ impl Render for SettingsTabs {
 }
 
 /// Pestañas de Ajustes, en el idioma actual.
-fn tabs() -> [&'static str; 7] {
+fn tabs() -> [&'static str; 8] {
     [
         tr("Emisión", "Stream"),
         tr("Salida", "Output"),
@@ -110,10 +113,11 @@ fn tabs() -> [&'static str; 7] {
         tr("Audio", "Audio"),
         tr("Grabación", "Recording"),
         tr("Eventos", "Events"),
+        tr("Chat", "Chat"),
         tr("General", "General"),
     ]
 }
-const TAB_COUNT: usize = 7;
+const TAB_COUNT: usize = 8;
 const BODY_HEIGHT: f32 = 470.;
 
 impl SettingsView {
@@ -178,6 +182,24 @@ impl SettingsView {
                 });
             }
         }));
+        let mut list_input = |values: &[String], placeholder: &'static str, set: fn(&mut crate::config::ChatSettings, Vec<String>)| {
+            let state = cx.new(|cx| InputState::new(window, cx).default_value(values.join(", ")).placeholder(placeholder));
+            subs.push(cx.subscribe(&state, move |this: &mut Self, state, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let values = split_list(&state.read(cx).value());
+                    this.main.update(cx, |m, cx| {
+                        set(&mut m.config.chat, values);
+                        m.chat_settings_changed(cx);
+                    });
+                }
+            }));
+            state
+        };
+        let chat_users =
+            list_input(&config.chat.hidden_users, tr("nightbot, streamelements…", "nightbot, streamelements…"), |c, v| c.hidden_users = v);
+        let chat_words = list_input(&config.chat.blocked_words, tr("palabra, otra frase…", "word, another phrase…"), |c, v| {
+            c.blocked_words = v
+        });
         let record_dir = cx.new(|cx| InputState::new(window, cx).default_value(config.output.record_dir.clone()));
         subs.push(cx.subscribe(&record_dir, |this: &mut Self, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -220,6 +242,8 @@ impl SettingsView {
             vertical_bitrate,
             record_dir,
             youtube_client,
+            chat_users,
+            chat_words,
             english: crate::i18n::is_english(),
             _subs: subs,
         };
@@ -334,6 +358,11 @@ impl SettingsView {
             m.settings_changed(cx);
         });
     }
+}
+
+/// Una lista escrita separada por comas (o saltos de línea), sin huecos vacíos.
+fn split_list(text: &str) -> Vec<String> {
+    text.split([',', '\n']).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect()
 }
 
 /// Textos de ejemplo de los campos de un destino: nombre, servidor y clave.
@@ -1317,6 +1346,72 @@ impl SettingsView {
             )
     }
 
+    fn chat_tab(&self, cx: &mut Context<Self>) -> Div {
+        let main = &self.main;
+        let chat = main.read(cx).config.chat.clone();
+        let theme = cx.theme();
+        let switch = |id: &'static str, checked: bool, set: fn(&mut crate::config::ChatSettings, bool)| {
+            let main = main.clone();
+            Switch::new(id).small().checked(checked).on_change(move |on, _, cx| {
+                let on = *on;
+                main.update(cx, |m, cx| {
+                    set(&mut m.config.chat, on);
+                    m.chat_settings_changed(cx);
+                })
+            })
+        };
+        let add_bots = cx.listener(|this, _: &ClickEvent, window, cx| {
+            let users = this.main.update(cx, |m, cx| {
+                m.config.chat.add_known_bots();
+                m.chat_settings_changed(cx);
+                m.config.chat.hidden_users.join(", ")
+            });
+            this.chat_users.update(cx, |s, cx| s.set_value(users, window, cx));
+        });
+        let cx: &App = cx;
+        v_flex()
+            .child(div().pb_1().text_sm().font_semibold().child(tr("Filtros", "Filters")))
+            .child(div().pb_2().text_xs().text_color(theme.muted_foreground).child(tr(
+                "Se aplican a los mensajes que llegan a partir de ahora, en el panel y en las fuentes «Chat». Las suscripciones, Super Chats, bits y regalos se muestran siempre. Con clic derecho en un mensaje puedes ocultarlo a él o a su autor.",
+                "They apply to messages arriving from now on, in the panel and in “Chat” sources. Subscriptions, Super Chats, bits and gifts always show. Right-click a message to hide it or its author.",
+            )))
+            .child(field(
+                tr("Ocultar usuarios", "Hide users"),
+                Some(tr("Separados por comas. Login de Twitch o nombre de YouTube.", "Comma separated. Twitch login or YouTube name.")),
+                v_flex().gap_1p5().child(Input::new(&self.chat_users).small()).child(
+                    h_flex().child(
+                        Button::new("chat-add-bots").outline().xsmall().label(tr("Añadir bots conocidos", "Add known bots")).on_click(add_bots),
+                    ),
+                ),
+                cx,
+            ))
+            .child(field(
+                tr("Ocultar comandos", "Hide commands"),
+                Some(tr("Los mensajes que empiezan por «!».", "Messages starting with “!”.")),
+                switch("chat-hide-commands", chat.hide_commands, |c, on| c.hide_commands = on),
+                cx,
+            ))
+            .child(field(
+                tr("Palabras bloqueadas", "Blocked words"),
+                Some(tr(
+                    "Separadas por comas. Palabra entera, sin distinguir mayúsculas ni tildes: «tonto» oculta «TÓNTO» pero no «tontería».",
+                    "Comma separated. Whole word, ignoring case and accents: “dumb” hides “DUMB” but not “dumbbell”.",
+                )),
+                Input::new(&self.chat_words).small(),
+                cx,
+            ))
+            .child(div().pt_3().pb_1().text_sm().font_semibold().child(tr("Emotes", "Emotes")))
+            .child(field(
+                tr("7TV, BetterTTV y FrankerFaceZ", "7TV, BetterTTV and FrankerFaceZ"),
+                Some(tr(
+                    "Los emotes globales y los de tu canal de Twitch, como los ve quien usa esas extensiones.",
+                    "Global and your Twitch channel's emotes, as people with those extensions see them.",
+                )),
+                switch("chat-third-party-emotes", chat.third_party_emotes, |c, on| c.third_party_emotes = on),
+                cx,
+            ))
+    }
+
     fn mouse_tab(&self, cx: &mut Context<Self>) -> Div {
         let main = &self.main;
         let m = main.read(cx);
@@ -1490,6 +1585,7 @@ impl Render for SettingsView {
             3 => self.audio_tab(cx),
             4 => self.record_tab(cx),
             5 => self.events_tab(cx),
+            6 => self.chat_tab(cx),
             _ => self.mouse_tab(cx),
         };
         // Las pestañas las pinta el diálogo (ver `open_tab`): aquí sólo el cuerpo.
