@@ -38,6 +38,7 @@ features = [
   "Win32_Storage_FileSystem",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Diagnostics_Debug",
+  "Win32_System_LibraryLoader",
   "Win32_System_Ole",
   "Win32_System_Performance",
   "Win32_System_ProcessStatus",
@@ -57,3 +58,8 @@ features = [
 
 [target.'cfg(windows)'.dependencies.windows-core]
 version = "0.62"
+
+# Fuente de navegador. Con MSVC enlaza el cargador de WebView2 estático: no
+# hace falta repartir WebView2Loader.dll (el runtime viene con Windows 10/11).
+[target.'cfg(windows)'.dependencies.webview2-com]
+version = "0.39"

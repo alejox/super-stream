@@ -26,7 +26,7 @@ use superstream_core::recorder::Recorder;
 /// Por qué una fuente no se pinta todavía en Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceSupport {
-    /// Texto, cuenta atrás, chat, navegador, vídeo, alertas: pendientes de este motor.
+    /// Texto, cuenta atrás, chat, vídeo, alertas: pendientes de este motor.
     NotYet,
     /// La pantalla, ventana o cámara no está (desconectada, cerrada).
     Missing,
@@ -36,7 +36,7 @@ pub enum SourceSupport {
 
 /// Última imagen recibida de una captura, copiada a una textura propia (la del
 /// pool de captura sólo vale durante el aviso).
-struct Latest {
+pub(super) struct Latest {
     device: Device,
     texture: Mutex<Option<Texture>>,
     closed: AtomicBool,
@@ -49,6 +49,19 @@ impl Latest {
 
     fn texture(&self) -> Option<Texture> {
         self.texture.lock().clone()
+    }
+
+    /// Sustituye la imagen por píxeles BGRA premultiplicados de la CPU.
+    pub(super) fn store_bgra(&self, width: u32, height: u32, bgra: &[u8]) {
+        let mut own = self.texture.lock();
+        let stride = width as usize * 4;
+        let result = match own.as_ref() {
+            Some(t) if t.size() == (width, height) => self.device.update_bgra(t, bgra, stride),
+            _ => self.device.texture_from_bgra(width, height, bgra, stride).map(|t| *own = Some(t)),
+        };
+        if let Err(e) = result {
+            log::warn!("Textura de la fuente: {e:#}");
+        }
     }
 }
 
@@ -98,6 +111,7 @@ impl CameraHandler for Latest {
 enum Live {
     Capture { _capture: Capture, latest: Arc<Latest> },
     Camera { _camera: CameraCapture, latest: Arc<Latest> },
+    Browser { _browser: super::browser::BrowserCapture, latest: Arc<Latest> },
     Still(Texture),
     Unsupported(SourceSupport),
 }
@@ -105,7 +119,7 @@ enum Live {
 impl Live {
     fn texture(&self) -> Option<Texture> {
         match self {
-            Live::Capture { latest, .. } | Live::Camera { latest, .. } => latest.texture(),
+            Live::Capture { latest, .. } | Live::Camera { latest, .. } | Live::Browser { latest, .. } => latest.texture(),
             Live::Still(t) => Some(t.clone()),
             Live::Unsupported(_) => None,
         }
@@ -451,6 +465,10 @@ impl Engine {
                     })
             }
             SourceKind::Image { path } => load_image(&self.device, path).map(Live::Still),
+            SourceKind::Browser(browser) => {
+                let latest = Latest::new(&self.device);
+                Ok(Live::Browser { _browser: super::browser::BrowserCapture::start(browser, latest.clone()), latest })
+            }
             SourceKind::Color { rgb } => {
                 let bgra = [(*rgb & 0xFF) as u8, (*rgb >> 8 & 0xFF) as u8, (*rgb >> 16 & 0xFF) as u8, 255];
                 self.device.texture_from_bgra(1, 1, &bgra, 4).map(Live::Still)
@@ -686,12 +704,17 @@ fn load_image(device: &Device, path: &str) -> Result<Texture> {
     let image = image::open(path).with_context(|| trf!("No se pudo abrir {path}", "Could not open {path}"))?.to_rgba8();
     let (w, h) = image.dimensions();
     let mut bgra = image.into_raw();
-    for px in bgra.chunks_exact_mut(4) {
+    premultiply_to_bgra(&mut bgra);
+    device.texture_from_bgra(w, h, &bgra, w as usize * 4)
+}
+
+/// RGBA sin premultiplicar → BGRA premultiplicado, en el sitio.
+pub(super) fn premultiply_to_bgra(rgba: &mut [u8]) {
+    for px in rgba.chunks_exact_mut(4) {
         let a = px[3] as u32;
         let (r, g, b) = ((px[0] as u32 * a / 255) as u8, (px[1] as u32 * a / 255) as u8, (px[2] as u32 * a / 255) as u8);
         px[0] = b;
         px[1] = g;
         px[2] = r;
     }
-    device.texture_from_bgra(w, h, &bgra, w as usize * 4)
 }

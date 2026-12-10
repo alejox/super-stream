@@ -16,7 +16,7 @@ sistema. Este documento explica cómo está hecha, qué funciona ya y qué falta
 | Twitch (chat, EventSub, Enhanced Broadcasting) y YouTube | `crates/core/src/twitch`, `youtube` | ✓ | ✓ (inicio de sesión con un clic, chat y bot; alertas, después) |
 | Idioma (español / inglés) | `crates/core/src/i18n.rs` | ✓ | ✓ |
 | Interfaz (GPUI) y tema «Super Stream» | `src/ui` (Mac) y `crates/app-windows/src/ui` | ✓ | ✓ |
-| Marketplace de overlays | `web/marketplace/catalog.json` | ✓ | ✓ (la web; en la app cuando haya fuente de navegador) |
+| Marketplace de overlays | `web/marketplace/catalog.json` | ✓ | ✓ (la web; los packs se añaden con «Navegador…») |
 
 El núcleo (`superstream-core`) es Rust portable sin `unsafe` y se prueba en
 Linux, macOS y Windows (`cargo test -p superstream-core`). Lo que necesita del
@@ -27,7 +27,7 @@ ganchos que cada app instala al arrancar (`core::threads`, `core::disk`).
 
 Un pack del marketplace es una página web más una entrada en el catálogo JSON.
 La app de Mac lo carga como fuente de navegador; OBS y Streamlabs como *Browser
-Source*; la app de Windows hará lo mismo con WebView2. El pack no sabe en qué
+Source*; la app de Windows, con WebView2. El pack no sabe en qué
 sistema corre: ese es el puente. Ver [MARKETPLACE.md](MARKETPLACE.md).
 
 ## El motor de Windows
@@ -58,6 +58,12 @@ al grabador del núcleo, exactamente igual que en Mac.
 - Escenas (crear, borrar, cambiar con Ctrl+1…9).
 - Fuentes: pantallas, ventanas, cámaras, imágenes (PNG, JPEG, WebP, GIF) y color;
   visibilidad, orden y borrado.
+- Fuente de navegador («Navegador…» en el + de Fuentes): una URL o un archivo
+  HTML local con fondo transparente, tamaño, fps (10–60) y CSS propio, como en
+  Mac. Sirve para overlays de StreamElements o Streamlabs y los packs del
+  marketplace. Usa el runtime de Microsoft Edge WebView2, que ya viene con
+  Windows 10 y 11 (si falta, el registro dice dónde descargarlo). La página se
+  vuelve a abrir sola si se cuelga o se cierra su proceso.
 - Mezclador: micrófono y sonido del sistema con volumen, silencio y vúmetro.
 - Destinos RTMP/RTMPS (Twitch, YouTube, Kick, TikTok, Instagram, X o un servidor
   propio); emisión a varios a la vez con reconexión.
@@ -85,12 +91,11 @@ al grabador del núcleo, exactamente igual que en Mac.
 
 ## Qué falta (en orden previsto)
 
-1. **Fuente de navegador (WebView2)**: overlays, alertas y el marketplace dentro de la app.
-2. **Texto, cuenta atrás, chat y alertas de Twitch**: hoy se muestran como «Pronto en Windows».
-3. **Vídeos como fuente** (Media Foundation Source Reader, igual que las cámaras).
-4. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
-5. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.
-6. Instalador (MSIX o Inno Setup) y firma.
+1. **Texto, cuenta atrás, chat y alertas de Twitch**: hoy se muestran como «Pronto en Windows».
+2. **Vídeos como fuente** (Media Foundation Source Reader, igual que las cámaras).
+3. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
+4. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.
+5. Instalador (MSIX o Inno Setup) y firma.
 
 ## Compilar y probar
 

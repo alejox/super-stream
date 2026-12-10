@@ -4,6 +4,7 @@
 //! que son los mismos que en macOS.
 
 mod audio;
+mod browser;
 mod video;
 
 use crate::config::{AudioSettings, Destination, OutputSettings, Scene, VideoSettings};

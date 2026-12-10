@@ -15,6 +15,7 @@
 //! - [`audio`]: micrófonos y audio del sistema (WASAPI) y codificador AAC.
 //! - [`camera`]: cámaras (Media Foundation).
 //! - [`process`]: prioridades de hilo, memoria y CPU del proceso, idioma.
+//! - [`web`]: páginas web fuera de pantalla (WebView2) para la fuente de navegador.
 //!
 //! En otros sistemas el crate está vacío: así `cargo check --workspace` pasa
 //! en macOS y Linux sin tocar nada de Windows.
@@ -31,3 +32,4 @@ pub mod display;
 pub mod encoder;
 pub mod gpu;
 pub mod process;
+pub mod web;

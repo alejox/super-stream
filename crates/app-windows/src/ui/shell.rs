@@ -6,7 +6,7 @@ use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scen
 use super::bot::{BotEdited, BotEditor};
 use super::chat::{Chat, ChatNotice};
 use super::{format_bytes, format_clock, icon, palette};
-use crate::config::{Config, Destination, Platform, Scene, SourceKind};
+use crate::config::{BROWSER_FPS, BrowserSource, Config, Destination, Platform, Scene, SourceKind};
 use crate::engine::{Command, Engine, SourceSupport, Stats};
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -17,7 +17,7 @@ use gpui_kit::component::resizable::{ResizablePanel, ResizableState, h_resizable
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use smallvec::smallvec;
@@ -252,6 +252,106 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    /// Añade (`id` vacío) o edita una fuente de navegador.
+    fn edit_browser(&mut self, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = id.and_then(|id| self.config.active_scene().sources.iter().find(|s| s.id == id)).and_then(|s| match &s.kind {
+            SourceKind::Browser(b) => Some((s.name.clone(), b.clone())),
+            _ => None,
+        });
+        if id.is_some() && existing.is_none() {
+            return;
+        }
+        let (current_name, browser) = existing.unwrap_or_else(|| (String::new(), BrowserSource::default()));
+        let mut field = |value: String, placeholder: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(placeholder))
+        };
+        let name = field(current_name, tr("Navegador", "Browser"), cx);
+        let url = field(browser.url.clone(), "https://…", cx);
+        let width = field(browser.width.to_string(), "1920", cx);
+        let height = field(browser.height.to_string(), "1080", cx);
+        let css = field(browser.css.clone(), "body { … }", cx);
+        let fps = cx.new(|_| browser.fps);
+        let shell = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (name2, url2, width2, height2, css2, fps2, shell, browser) =
+                (name.clone(), url.clone(), width.clone(), height.clone(), css.clone(), fps.clone(), shell.clone(), browser.clone());
+            let current_fps = *fps.read(cx);
+            let fps_buttons = BROWSER_FPS.iter().map(|&value| {
+                let fps = fps.clone();
+                Button::new(("browser-fps", value as usize)).outline().small().label(value.to_string()).selected(value == current_fps).on_click(
+                    move |_, _, cx| {
+                        fps.update(cx, |fps, cx| {
+                            *fps = value;
+                            cx.notify();
+                        })
+                    },
+                )
+            });
+            dialog
+                .title(if id.is_some() { tr("Fuente de navegador", "Browser source") } else { tr("Añadir fuente de navegador", "Add browser source") })
+                .w(px(520.))
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(labelled(tr("Nombre", "Name"), Input::new(&name)))
+                        .child(labelled(tr("URL o archivo HTML", "URL or HTML file"), Input::new(&url)))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().child(labelled(tr("Ancho", "Width"), Input::new(&width))))
+                                .child(div().flex_1().child(labelled(tr("Alto", "Height"), Input::new(&height)))),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_xs().text_color(gpui_kit::rgb(0x8291AD)).child(tr("Fotogramas por segundo", "Frames per second")))
+                                .child(h_flex().gap_1().children(fps_buttons)),
+                        )
+                        .child(labelled(tr("CSS personalizado", "Custom CSS"), Input::new(&css)))
+                        .child(div().text_xs().text_color(gpui_kit::rgb(0x8291AD)).child(tr(
+                            "Pega la URL de tu overlay (StreamElements, Streamlabs, el marketplace…). La página se dibuja con fondo transparente. Necesita el runtime de WebView2, que ya trae Windows 10 y 11.",
+                            "Paste your overlay URL (StreamElements, Streamlabs, the marketplace…). The page is drawn with a transparent background. Needs the WebView2 runtime, which Windows 10 and 11 already include.",
+                        ))),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(DialogClose::new().trigger(|b: Button| b.label(tr("Cancelar", "Cancel"))))
+                        .child(DialogAction::new().child(Button::new("browser-ok").primary().label(if id.is_some() {
+                            tr("Guardar", "Save")
+                        } else {
+                            tr("Añadir", "Add")
+                        }))),
+                )
+                .on_ok(move |_, _, cx| {
+                    let size = |input: &Entity<InputState>, fallback: u32, cx: &App| {
+                        input.read(cx).value().trim().parse::<u32>().map_or(fallback, |v| v.clamp(16, 4096))
+                    };
+                    let edited = BrowserSource {
+                        url: url2.read(cx).value().trim().to_string(),
+                        width: size(&width2, browser.width, cx),
+                        height: size(&height2, browser.height, cx),
+                        fps: *fps2.read(cx),
+                        css: css2.read(cx).value().to_string(),
+                    };
+                    let name = name2.read(cx).value().trim().to_string();
+                    let name = if name.is_empty() { tr("Navegador", "Browser").to_string() } else { name };
+                    shell
+                        .update(cx, |this, cx| match id {
+                            None => this.add_source(name, SourceKind::Browser(edited), cx),
+                            Some(id) => {
+                                if let Some(s) = this.config.active_scene_mut().sources.iter_mut().find(|s| s.id == id) {
+                                    s.name = name;
+                                    s.kind = SourceKind::Browser(edited);
+                                }
+                                this.scene_changed(cx);
+                            }
+                        })
+                        .ok();
+                    true
+                })
+        });
     }
 
     fn toggle_source_visible(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -576,6 +676,12 @@ impl Shell {
                 }
                 menu.separator()
                     .item(item(tr("Imagen…", "Image…").to_string(), "image", weak.clone(), |this, cx| this.pick_image(cx)))
+                    .item({
+                        let weak = weak.clone();
+                        PopupMenuItem::new(tr("Navegador…", "Browser…")).icon(Icon::new(IconName::Globe).mr_1()).on_click(move |_, window, cx| {
+                            weak.update(cx, |this, cx| this.edit_browser(None, window, cx)).ok();
+                        })
+                    })
                     .item(item("Color".to_string(), "layers", weak.clone(), |this, cx| {
                         this.add_source("Color".into(), SourceKind::Color { rgb: 0x070B14 }, cx)
                     }))
@@ -630,6 +736,16 @@ impl Shell {
                             SourceSupport::Failed => (tr("Error", "Error"), palette::live()),
                         };
                         el.child(div().text_xs().text_color(color).child(text))
+                    })
+                    .when(matches!(source.kind, SourceKind::Browser(_)), |el| {
+                        el.child(
+                            Button::new(("source-edit", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(icon("pencil"))
+                                .tooltip(tr("Editar", "Edit"))
+                                .on_click(cx.listener(move |this, _, window, cx| this.edit_browser(Some(id), window, cx))),
+                        )
                     })
                     .child(
                         Button::new(("source-up", ix))
