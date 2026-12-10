@@ -171,6 +171,82 @@ fn moved_panels_are_saved_restored_and_reset(cx: &mut TestAppContext) {
     main.update(cx, |m, _| m.engine.shutdown());
 }
 
+/// Un panel web aparece de pestaña con el chat; su X lo cierra (sigue en la
+/// configuración, cerrado), se reabre, se restaura en otra ventana y se borra.
+#[gpui_kit::test]
+fn web_panels_dock_close_reopen_and_restore(cx: &mut TestAppContext) {
+    use super::super::panels::PanelKind;
+    let (handle, shell) = super::open_shell(cx, test_config());
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let redraw = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+        cx.run_until_parked();
+    };
+    let id = main.update(cx, |m, cx| {
+        let id = m.config.ui.add_web_dock("Alertas", "https://example.com/alerts");
+        m.settings_changed(cx);
+        id
+    });
+    redraw(cx);
+    let groups = |cx: &mut TestAppContext, shell: &Entity<Shell>| {
+        shell.read_with(cx, |s, cx| (s.web_panel_group(id, cx), s.panel_group(PanelKind::Chat, cx)))
+    };
+    let (web, chat) = groups(cx, &shell);
+    assert!(web.is_some());
+    assert_eq!(web, chat, "de pestaña con el chat");
+    assert!(main.read_with(cx, |m, _| m.config.ui.dock_layout.is_some()), "la distribución con el panel se guarda");
+
+    // Su X: sale del dock y queda cerrado, no borrado.
+    cx.update_window(handle, |_, window, cx| shell.update(cx, |s, cx| s.close_web_panel(id, window, cx))).unwrap();
+    redraw(cx);
+    assert_eq!(groups(cx, &shell).0, None);
+    main.read_with(cx, |m, _| {
+        assert_eq!(m.config.ui.web_docks.len(), 1);
+        assert!(!m.config.ui.web_docks[0].open);
+    });
+
+    // Reabierto (el interruptor de Ajustes): vuelve junto al chat.
+    main.update(cx, |m, cx| {
+        m.config.ui.web_docks[0].open = true;
+        m.settings_changed(cx);
+    });
+    redraw(cx);
+    let (web, chat) = groups(cx, &shell);
+    assert!(web.is_some());
+    assert_eq!(web, chat);
+
+    // Otra ventana con esta configuración: el panel sigue donde estaba.
+    let config = main.read_with(cx, |m, _| m.config.clone());
+    let (again_handle, again) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| Shell::new(config, window, cx)))
+        })
+        .expect("open window");
+    cx.update_window(again_handle, |_, window, cx| frame(window, cx)).unwrap();
+    let (web, chat) = groups(cx, &again);
+    assert!(web.is_some(), "se restaura");
+    assert_eq!(web, chat);
+    again.update(cx, |s, cx| s.main().update(cx, |m, _| m.engine.shutdown()));
+
+    // Restablecer los paneles lo deja junto al chat.
+    cx.update_window(handle, |_, window, cx| shell.update(cx, |s, cx| s.reset_panels(window, cx))).unwrap();
+    redraw(cx);
+    let (web, chat) = groups(cx, &shell);
+    assert!(web.is_some());
+    assert_eq!(web, chat);
+    assert_eq!(main.read_with(cx, |m, _| m.config.ui.web_docks.len()), 1, "restablecer no lo borra");
+
+    // Borrado en Ajustes: fuera del dock.
+    main.update(cx, |m, cx| {
+        m.config.ui.web_docks.clear();
+        m.settings_changed(cx);
+    });
+    redraw(cx);
+    assert_eq!(groups(cx, &shell).0, None);
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
 #[gpui_kit::test]
 fn mouse_buttons_are_learned_and_run_their_action(cx: &mut TestAppContext) {
     let (_, main) = open(cx);

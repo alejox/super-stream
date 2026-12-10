@@ -14,7 +14,7 @@ use crate::i18n::tr;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
 use gpui_kit::component::dock::{
-    BasePanel, DockAreaState, DockLayout, Panel, PanelControl, PanelEvent, PanelId, PanelState, TabGroup,
+    BasePanel, DockAreaState, DockLayout, Panel, PanelControl, PanelEvent, PanelId, PanelInfo, PanelState, TabGroup,
     panel_handle, register_panel,
 };
 use gpui_kit::prelude::*;
@@ -282,6 +282,236 @@ impl Render for AppPanel {
     }
 }
 
+/// El `NSView` de la ventana (no lo hay en los tests).
+pub fn ns_view(window: &Window) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::AppKit(appkit)) => Some(appkit.ns_view),
+        _ => None,
+    }
+}
+
+/// Nombre de los paneles web en la distribución guardada (su id va en `info`).
+pub const WEB_PANEL: &str = "web";
+
+type WebClosed = Rc<dyn Fn(u32, PanelId, &mut Window, &mut App)>;
+
+/// Pide volver a pintar (a quien coloca las páginas y la vista previa).
+pub type Repaint = Rc<dyn Fn(&mut App)>;
+
+/// Un panel con una página web (de un plugin, de alertas, el panel de
+/// actividad de una plataforma…). Su cuerpo sólo marca el hueco: la página es
+/// una vista nativa que `Shell` coloca encima con [`WebPanel::place`].
+pub struct WebPanel {
+    id: u32,
+    name: SharedString,
+    url: String,
+    area: WeakEntity<DockArea>,
+    slot: PreviewSlot,
+    page: Option<::platform::web_dock::WebDock>,
+    focus: FocusHandle,
+    grip: Option<PanelGrip>,
+    closed: WebClosed,
+}
+
+impl WebPanel {
+    pub fn new(
+        dock: &crate::config::WebDock,
+        area: WeakEntity<DockArea>,
+        changed: impl Fn(&mut App) + 'static,
+        closed: WebClosed,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            id: dock.id,
+            name: dock.name.clone().into(),
+            url: dock.url.clone(),
+            area,
+            slot: PreviewSlot::new(changed),
+            page: None,
+            focus: cx.focus_handle(),
+            grip: None,
+            closed,
+        }
+    }
+
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Cambia nombre y dirección (la página se recarga si cambia la dirección).
+    pub fn update(&mut self, dock: &crate::config::WebDock, cx: &mut Context<Self>) {
+        self.name = dock.name.clone().into();
+        if self.url != dock.url {
+            self.url = dock.url.clone();
+            if let Some(page) = &self.page {
+                page.load(&self.url);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Pone la página sobre su hueco, o la oculta con `hidden` (un diálogo o
+    /// un arrastre que quedaría debajo) o si pisa `avoid` (los avisos).
+    /// `ns_view` es la vista de la ventana.
+    pub fn place(&mut self, ns_view: Option<std::ptr::NonNull<std::ffi::c_void>>, hidden: bool, avoid: Option<Bounds<Pixels>>) {
+        let covered = |b: &Bounds<Pixels>| avoid.is_some_and(|avoid| avoid.intersects(b));
+        let frame = self.slot.get().filter(|b| !hidden && !covered(b)).map(|b| {
+            let (x, y) = (f64::from(f32::from(b.origin.x)), f64::from(f32::from(b.origin.y)));
+            (x, y, f64::from(f32::from(b.size.width)), f64::from(f32::from(b.size.height)))
+        });
+        if let Some(ns_view) = ns_view.filter(|_| self.page.is_none() && frame.is_some()) {
+            // La página se crea la primera vez que se ve.
+            self.page = ::platform::web_dock::WebDock::new(ns_view);
+            if let Some(page) = &self.page {
+                page.load(&self.url);
+            }
+        }
+        if let Some(page) = &mut self.page {
+            page.place(frame);
+        }
+    }
+
+    fn reload(&mut self) {
+        if let Some(page) = &self.page {
+            page.reload();
+        }
+    }
+
+    /// Lo que hace su X: sale del dock (y queda cerrado en la configuración).
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Después: el dock avisa a este mismo panel de que sale.
+        let (me, area) = (cx.entity(), self.area.clone());
+        window.defer(cx, move |window, cx| {
+            area.update(cx, |area, cx| area.remove_panel(me, window, cx)).ok();
+        });
+    }
+}
+
+impl EventEmitter<PanelEvent> for WebPanel {}
+
+impl Focusable for WebPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl BasePanel for WebPanel {
+    fn panel_name(&self) -> &'static str {
+        WEB_PANEL
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !active {
+            self.slot.set(None, cx);
+        }
+    }
+
+    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, cx: &mut Context<Self>) {
+        self.grip = Some(PanelGrip { panel: PanelId::from(cx.entity_id()), group, title: self.name.clone() });
+        cx.notify();
+    }
+
+    fn on_removed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.slot.set(None, cx);
+        self.page = None;
+        (self.closed)(self.id, PanelId::from(cx.entity_id()), window, cx);
+    }
+
+    fn dump(&self, _: &App) -> PanelState {
+        let mut state = PanelState::new(WEB_PANEL);
+        state.info = PanelInfo::panel(serde_json::json!({ "id": self.id }));
+        state
+    }
+}
+
+impl Panel for WebPanel {
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.name.clone()
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+
+    fn title_bar(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl Render for WebPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+        let theme = cx.theme();
+        let id = self.id;
+        let label = div()
+            .id(SharedString::from(format!("web-panel-grip-{id}")))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .text_xs()
+            .font_semibold()
+            .text_color(theme.muted_foreground)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .when(self.grip.is_some(), |el| el.cursor_grab())
+            .child(self.name.to_uppercase());
+        let slot = self.slot.clone();
+        v_flex()
+            .debug_selector(move || format!("web-panel-{id}"))
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .px(px(4.))
+            .pt_1()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h(px(28.))
+                    .pl_3()
+                    .pr_1()
+                    .gap_1()
+                    .child(grip(label, self.grip.as_ref(), cx))
+                    .child(
+                        Button::new(("web-reload", id))
+                            .ghost()
+                            .xsmall()
+                            .icon(super::twitch::lucide("refresh-cw"))
+                            .tooltip(tr("Recargar", "Reload"))
+                            .on_click(cx.listener(|this, _, _, _| this.reload())),
+                    )
+                    .child(
+                        Button::new(("web-close", id))
+                            .ghost()
+                            .xsmall()
+                            .icon(super::twitch::lucide("x"))
+                            .tooltip(tr("Cerrar panel", "Close panel"))
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(6.))
+                    .bg(theme.secondary)
+                    .on_prepaint(move |bounds, _, cx| slot.set(Some(bounds), cx)),
+            )
+    }
+}
+
 /// Medidas de la distribución de siempre.
 pub struct DefaultSizes {
     /// Ancho de escenas, fuentes, mezclador, destinos y controles (`None`: se
@@ -292,13 +522,18 @@ pub struct DefaultSizes {
     pub chat: f32,
 }
 
-/// La distribución de siempre: la vista previa con el chat a la derecha y, debajo,
-/// escenas, fuentes, mezclador, destinos y controles en fila.
-pub fn default_layout(panels: &[Entity<AppPanel>; 7], sizes: &DefaultSizes, cx: &App) -> DockLayout {
+/// La distribución de siempre: la vista previa con el chat (y los paneles web,
+/// de pestaña con él) a la derecha y, debajo, escenas, fuentes, mezclador,
+/// destinos y controles en fila.
+pub fn default_layout(
+    panels: &[Entity<AppPanel>; 7],
+    web: &[Entity<WebPanel>],
+    sizes: &DefaultSizes,
+    cx: &App,
+) -> DockLayout {
     let tabs = |kind: PanelKind| DockLayout::tabs().panel_view(panel_handle(panels[kind as usize].clone()), cx);
-    let top = DockLayout::h_split()
-        .child(tabs(PanelKind::Preview), None)
-        .child(tabs(PanelKind::Chat), Some(px(sizes.chat)));
+    let chat = web.iter().fold(tabs(PanelKind::Chat), |tabs, page| tabs.panel_view(panel_handle(page.clone()), cx));
+    let top = DockLayout::h_split().child(tabs(PanelKind::Preview), None).child(chat, Some(px(sizes.chat)));
     let bottom = [PanelKind::Scenes, PanelKind::Sources, PanelKind::Mixer, PanelKind::Destinations, PanelKind::Controls]
         .into_iter()
         .zip(sizes.columns)
@@ -307,10 +542,11 @@ pub fn default_layout(panels: &[Entity<AppPanel>; 7], sizes: &DefaultSizes, cx: 
 }
 
 /// Pone la distribución guardada si es de esta versión y tiene todos los
-/// paneles; si no, la de siempre.
+/// paneles (los web abiertos incluidos); si no, la de siempre.
 pub fn restore(
     area: &Entity<DockArea>,
     panels: &[Entity<AppPanel>; 7],
+    web: &[Entity<WebPanel>],
     saved: Option<&serde_json::Value>,
     default: DockLayout,
     window: &mut Window,
@@ -322,9 +558,20 @@ pub fn restore(
         let panel = panel.clone();
         register_panel(cx, name, move |_, _, _| panel_handle(panel.clone()));
     }
+    let chat = panels[PanelKind::Chat as usize].clone();
+    let pages = web.to_vec();
+    register_panel(cx, WEB_PANEL, move |build, _, cx| {
+        let id = web_id(build.info());
+        // `complete` ya ha comprobado que cada id guardado tiene su panel.
+        match pages.iter().find(|page| Some(page.read(cx).id) == id) {
+            Some(page) => panel_handle(page.clone()),
+            None => panel_handle(chat.clone()),
+        }
+    });
+    let ids: Vec<u32> = web.iter().map(|page| page.read(cx).id).collect();
     let state = saved
         .and_then(|value| serde_json::from_value::<DockAreaState>(value.clone()).ok())
-        .filter(|state| state.version == Some(LAYOUT_VERSION) && complete(state));
+        .filter(|state| state.version == Some(LAYOUT_VERSION) && complete(state, &ids));
     area.update(cx, |area, cx| {
         let loaded = state.is_some_and(|state| area.load(state, window, cx).is_ok());
         if !loaded {
@@ -333,21 +580,35 @@ pub fn restore(
     });
 }
 
-/// Una distribución guardada sirve si tiene cada panel exactamente una vez
-/// (y ningún dock lateral: todo va en el centro).
-fn complete(state: &DockAreaState) -> bool {
-    fn names<'a>(state: &'a PanelState, out: &mut Vec<&'a str>) {
-        out.push(&state.panel_name);
+fn web_id(info: &PanelInfo) -> Option<u32> {
+    match info {
+        PanelInfo::Panel(value) => value.get("id")?.as_u64()?.try_into().ok(),
+        _ => None,
+    }
+}
+
+/// Una distribución guardada sirve si tiene cada panel exactamente una vez,
+/// los web justo los abiertos (`web`), y ningún dock lateral: todo va en el centro.
+fn complete(state: &DockAreaState, web: &[u32]) -> bool {
+    fn walk<'a>(state: &'a PanelState, names: &mut Vec<&'a str>, web: &mut Vec<Option<u32>>) {
+        if state.panel_name == WEB_PANEL {
+            web.push(web_id(&state.info));
+        } else {
+            names.push(&state.panel_name);
+        }
         for child in &state.children {
-            names(child, out);
+            walk(child, names, web);
         }
     }
     if state.left_dock.is_some() || state.right_dock.is_some() || state.bottom_dock.is_some() {
         return false;
     }
-    let mut found = Vec::new();
-    names(&state.center, &mut found);
-    PanelKind::ALL.iter().all(|kind| found.iter().filter(|name| **name == kind.name()).count() == 1)
+    let (mut names, mut found) = (Vec::new(), Vec::new());
+    walk(&state.center, &mut names, &mut found);
+    let mut expected: Vec<_> = web.iter().copied().map(Some).collect();
+    expected.sort();
+    found.sort();
+    PanelKind::ALL.iter().all(|kind| names.iter().filter(|name| **name == kind.name()).count() == 1) && found == expected
 }
 
 /// La distribución actual, para guardarla.
@@ -369,6 +630,27 @@ mod tests {
 
     #[core::prelude::v1::test]
     fn incomplete_layouts_are_ignored() {
-        assert!(!complete(&DockAreaState::default()), "sin paneles");
+        assert!(!complete(&DockAreaState::default(), &[]), "sin paneles");
+    }
+
+    #[core::prelude::v1::test]
+    fn saved_web_panels_must_match_the_open_ones() {
+        let panel = |name: &str, info: serde_json::Value| {
+            let mut state = PanelState::new(name);
+            state.info = PanelInfo::panel(info);
+            state
+        };
+        let mut center = PanelState::new("root");
+        center.children = PanelKind::ALL.iter().map(|k| PanelState::new(k.name())).collect();
+        let mut state = DockAreaState { center, ..DockAreaState::default() };
+        assert!(complete(&state, &[]));
+        state.center.children.push(panel(WEB_PANEL, serde_json::json!({ "id": 4 })));
+        assert!(complete(&state, &[4]));
+        assert!(!complete(&state, &[]), "uno que ya no está abierto");
+        assert!(!complete(&state, &[4, 5]), "falta uno abierto");
+        state.center.children.push(panel(WEB_PANEL, serde_json::json!({ "id": 4 })));
+        assert!(!complete(&state, &[4]), "repetido");
+        assert_eq!(web_id(&PanelInfo::panel(serde_json::json!({ "id": 7 }))), Some(7));
+        assert_eq!(web_id(&PanelInfo::panel(serde_json::Value::Null)), None);
     }
 }

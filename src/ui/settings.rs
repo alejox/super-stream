@@ -44,6 +44,9 @@ pub struct SettingsView {
     /// Canal nuevo que se va a añadir a «Más canales» y su plataforma.
     new_channel: Entity<InputState>,
     new_channel_platform: Platform,
+    /// Panel web nuevo: nombre y dirección.
+    web_name: Entity<InputState>,
+    web_url: Entity<InputState>,
     /// Idioma de los textos de ejemplo de los campos (se puede cambiar con Ajustes abierto).
     english: bool,
     _subs: Vec<Subscription>,
@@ -211,6 +214,15 @@ impl SettingsView {
         }));
         let channels = main.read(cx).channels.clone();
         subs.push(cx.observe(&channels, |_, _, cx| cx.notify()));
+        let web_name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Nombre (opcional)", "Name (optional)")));
+        let web_url = cx.new(|cx| InputState::new(window, cx).placeholder(tr("https://…", "https://…")));
+        for input in [&web_name, &web_url] {
+            subs.push(cx.subscribe_in(input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.add_web_dock(window, cx);
+                }
+            }));
+        }
         let record_dir = cx.new(|cx| InputState::new(window, cx).default_value(config.output.record_dir.clone()));
         subs.push(cx.subscribe(&record_dir, |this: &mut Self, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -257,6 +269,8 @@ impl SettingsView {
             chat_words,
             new_channel,
             new_channel_platform: Platform::Kick,
+            web_name,
+            web_url,
             english: crate::i18n::is_english(),
             _subs: subs,
         };
@@ -319,6 +333,7 @@ impl SettingsView {
         for (input, text) in self.youtube_client.iter().zip(youtube_client_placeholders()) {
             set(input, text);
         }
+        set(&self.web_name, tr("Nombre (opcional)", "Name (optional)"));
     }
 
     /// Crea los campos de destinos nuevos y actualiza las claves o servidores cambiados desde fuera.
@@ -358,6 +373,27 @@ impl SettingsView {
             }
         });
         self.new_channel.update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
+    /// Añade el panel web que se ha escrito (aparece de pestaña junto al chat).
+    fn add_web_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.web_url.read(cx).value().to_string();
+        let Some(url) = crate::config::WebDock::normalize_url(&url) else { return };
+        let name = self.web_name.read(cx).value().to_string();
+        self.edit_web_docks(|ui| {
+            ui.add_web_dock(&name, &url);
+        }, cx);
+        for input in [&self.web_name, &self.web_url] {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    fn edit_web_docks(&mut self, edit: impl FnOnce(&mut crate::config::UiSettings), cx: &mut Context<Self>) {
+        self.main.update(cx, |m, cx| {
+            edit(&mut m.config.ui);
+            m.settings_changed(cx);
+        });
+        cx.notify();
     }
 
     fn edit_channels(&mut self, edit: impl FnOnce(&mut crate::config::ChatSettings), cx: &mut Context<Self>) {
@@ -1650,6 +1686,73 @@ impl SettingsView {
             )
     }
 
+    /// «Paneles web»: páginas que se acoplan al dock como un panel más.
+    fn web_docks_section(&self, cx: &mut Context<Self>) -> Div {
+        let docks = self.main.read(cx).config.ui.web_docks.clone();
+        let muted = cx.theme().muted_foreground;
+        let rows: Vec<AnyElement> = docks
+            .iter()
+            .map(|dock| {
+                let id = dock.id;
+                h_flex()
+                    .gap_2()
+                    .py_1()
+                    .child(super::twitch::lucide("globe").small().text_color(muted))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(dock.name.clone()))
+                            .child(div().text_xs().truncate().text_color(muted).child(dock.url.clone())),
+                    )
+                    .child(div().text_xs().text_color(muted).child(tr("En el dock", "Docked")))
+                    .child(Switch::new(("web-dock-open", id as usize)).small().checked(dock.open).on_change(cx.listener(
+                        move |this, on: &bool, _, cx| {
+                            let on = *on;
+                            this.edit_web_docks(|ui| {
+                                if let Some(d) = ui.web_docks.iter_mut().find(|d| d.id == id) {
+                                    d.open = on;
+                                }
+                            }, cx)
+                        },
+                    )))
+                    .child(
+                        Button::new(("web-dock-remove", id as usize))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Delete)
+                            .tooltip(tr("Quitar este panel", "Remove this panel"))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.edit_web_docks(|ui| ui.web_docks.retain(|d| d.id != id), cx)
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        v_flex()
+            .child(div().pt_5().pb_1().text_sm().font_semibold().child(tr("Paneles web", "Web panels")))
+            .child(div().pb_2().text_xs().text_color(muted).child(tr(
+                "Páginas que se acoplan como un panel más (alertas, actividad del canal, el panel de un plugin…): se arrastran desde su cabecera, se ponen de pestaña con otro panel y recuerdan la sesión iniciada. Aparecen junto al chat; con la X se cierran y aquí se vuelven a abrir.",
+                "Pages docked like any other panel (alerts, channel activity, a plugin's panel…): drag them by their header, tab them with another panel, and they stay signed in. They appear next to the chat; close them with the X and reopen them here.",
+            )))
+            .children(rows)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(div().w(px(180.)).flex_none().child(Input::new(&self.web_name).small()))
+                    .child(div().flex_1().child(Input::new(&self.web_url).small()))
+                    .child(
+                        Button::new("web-dock-add")
+                            .outline()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(tr("Añadir", "Add"))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_web_dock(window, cx))),
+                    ),
+            )
+    }
+
     fn mouse_tab(&self, cx: &mut Context<Self>) -> Div {
         let main = &self.main;
         let m = main.read(cx);
@@ -1824,7 +1927,7 @@ impl Render for SettingsView {
             4 => self.record_tab(cx),
             5 => self.events_tab(cx),
             6 => self.chat_tab(cx),
-            _ => self.mouse_tab(cx),
+            _ => v_flex().child(self.mouse_tab(cx)).child(self.web_docks_section(cx)),
         };
         // Las pestañas las pinta el diálogo (ver `open_tab`): aquí sólo el cuerpo.
         div().size_full().child(v_flex().size_full().pr_2().overflow_y_scrollbar().child(body))

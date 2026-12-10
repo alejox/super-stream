@@ -10,7 +10,7 @@ use super::palette;
 use super::settings;
 use super::chat::Chat;
 use super::live_panel::LivePanel;
-use super::panels::{self, AppPanel, DockArea, DockEvent, DockSkin, PanelGrip, PanelHooks, PanelKind, PreviewSlot};
+use super::panels::{self, AppPanel, DockArea, DockEvent, DockSkin, PanelGrip, PanelHooks, PanelKind, PreviewSlot, WebPanel};
 use super::meters::{self, Meters};
 use super::twitch::Twitch;
 use super::youtube::YouTube;
@@ -2069,11 +2069,16 @@ impl Shell {
         let chat_panel = cx.new(|cx| LivePanel::new(main.clone(), chat, twitch, youtube, window, cx));
         let show_chat = chat_panel_visible(&main, cx);
         let shell = cx.weak_entity();
-        let preview_slot = PreviewSlot::new(move |cx| {
+        let repaint: panels::Repaint = Rc::new(move |cx| {
             shell.update(cx, |_, cx| cx.notify()).ok();
         });
+        let preview_slot = PreviewSlot::new({
+            let repaint = repaint.clone();
+            move |cx| repaint(cx)
+        });
         let dock = cx.new(|cx| {
-            Dock::new(main.clone(), meters.clone(), meter_slots.clone(), chat_panel.clone(), preview_slot.clone(), window, cx)
+            let parts = (meters.clone(), meter_slots.clone(), chat_panel.clone(), preview_slot.clone(), repaint);
+            Dock::new(main.clone(), parts, window, cx)
         });
         let _subs = vec![
             cx.observe(&main, |this: &mut Self, main, cx| {
@@ -2265,6 +2270,22 @@ impl Shell {
         });
     }
 
+    /// El grupo de pestañas del panel web `id`, si está en el dock.
+    #[cfg(test)]
+    pub fn web_panel_group(&self, id: u32, cx: &App) -> Option<gpui_kit::component::dock::NodeId> {
+        use gpui_kit::component::dock::{DockPlacement, PanelId};
+        let dock = self.dock.read(cx);
+        let page = dock.web_panels.iter().find(|page| page.read(cx).id() == id)?;
+        dock.area.read(cx).layout(DockPlacement::Center)?.find_panel_node(PanelId::from(page.entity_id()))
+    }
+
+    /// Pulsa la X del panel web `id`.
+    #[cfg(test)]
+    pub fn close_web_panel(&self, id: u32, window: &mut Window, cx: &mut App) {
+        let page = self.dock.read(cx).web_panels.iter().find(|page| page.read(cx).id() == id).cloned().expect("abierto");
+        page.update(cx, |page, cx| page.close(window, cx));
+    }
+
     #[cfg(test)]
     pub fn reset_panels(&self, window: &mut Window, cx: &mut App) {
         self.dock.update(cx, |dock, cx| dock.reset_layout(window, cx));
@@ -2315,6 +2336,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let web_pages = self.dock.read(cx).web_pages();
         if self.close_state == CloseState::Stopping {
             return v_flex().size_full().bg(cx.theme().background).items_center().justify_center()
                 .child(tr("Cerrando Super Stream…", "Closing Super Stream…")).into_any_element();
@@ -2332,6 +2354,14 @@ impl Render for Shell {
             .bg(cx.theme().background)
             .key_context("SuperStream")
             .track_focus(&self.focus)
+            // La vista de GPUI no recupera sola el teclado que se llevó una página web.
+            .when(!web_pages.is_empty(), |el| {
+                el.capture_any_mouse_down(|_, window, _| {
+                    if let Some(view) = panels::ns_view(window) {
+                        ::platform::web_dock::focus_host(view);
+                    }
+                })
+            })
             .on_drag_move(cx.listener(|this, _: &DragMoveEvent<panels::DragPanel>, _, cx| {
                 if !this.panel_drag {
                     this.panel_drag = true;
@@ -2403,6 +2433,24 @@ impl Render for Shell {
                     .child(AnyView::from(self.dock.clone()).cached(StyleRefinement::default().size_full()))
                     .when_some(preview_rect, |el, (at, size)| {
                         el.child(div().absolute().flex().left(at.x).top(at.y).w(size.width).h(size.height).child(self.preview.clone()))
+                    })
+                    // Las páginas web, sobre su hueco; ocultas si quedarían encima de un
+                    // diálogo o de un panel que se arrastra.
+                    .when(!web_pages.is_empty(), |el| {
+                        let dragging = self.panel_drag;
+                        el.on_prepaint(move |_, window, cx| {
+                            let hidden = dragging || cx.has_active_drag() || window.has_active_dialog(cx) || window.has_active_sheet(cx);
+                            // Los avisos salen arriba a la derecha: una página ahí los taparía.
+                            let notes = window.notifications(cx).len();
+                            let avoid = (notes > 0).then(|| {
+                                let width = window.viewport_size().width;
+                                Bounds::new(point(width - px(440.), px(0.)), size(px(440.), px(48. + 112. * notes as f32)))
+                            });
+                            let view = panels::ns_view(window);
+                            for page in web_pages {
+                                page.update(cx, |page, _| page.place(view, hidden, avoid));
+                            }
+                        })
                     })
                     // El nivel de los vúmetros, encima de sus pistas (ver `MeterSlots`).
                     .child({
@@ -3099,6 +3147,12 @@ struct Dock {
     panels: [Entity<DockColumn>; 5],
     /// La distribución que hay guardada: sólo se vuelve a guardar si cambia.
     saved_layout: Option<serde_json::Value>,
+    /// Los paneles web abiertos (los de `config.ui.web_docks` con `open`).
+    web_panels: Vec<Entity<WebPanel>>,
+    /// Los paneles web de la configuración la última vez que se miraron.
+    web_synced: Vec<crate::config::WebDock>,
+    /// Pide a `Shell` que vuelva a colocar las páginas web.
+    repaint: panels::Repaint,
     meters: Entity<Meters>,
     /// Dónde quedó cada barra de los vúmetros (ver `paint_meter_levels`).
     meter_slots: MeterSlots,
@@ -3341,10 +3395,7 @@ const COLUMN_GAP: f32 = 8.;
 impl Dock {
     fn new(
         main: Entity<MainView>,
-        meters: Entity<Meters>,
-        meter_slots: MeterSlots,
-        chat: Entity<LivePanel>,
-        preview: PreviewSlot,
+        (meters, meter_slots, chat, preview, repaint): (Entity<Meters>, MeterSlots, Entity<LivePanel>, PreviewSlot, panels::Repaint),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -3390,12 +3441,21 @@ impl Dock {
                 cx.new(|cx| AppPanel::new(kind, column.into(), hooks, cx))
             }
         });
-        let default = Self::default_layout(&main, &app_panels, window, cx);
+        let web_synced = main.read(cx).config.ui.web_docks.clone();
+        let web_panels: Vec<_> = web_synced
+            .iter()
+            .filter(|d| d.open)
+            .map(|d| Self::web_panel(d, area.downgrade(), &repaint, cx))
+            .collect();
+        let default = Self::default_layout(&main, &app_panels, &web_panels, window, cx);
         let saved = main.read(cx).config.ui.dock_layout.clone();
-        panels::restore(&area, &app_panels, saved.as_ref(), default, window, cx);
+        panels::restore(&area, &app_panels, &web_panels, saved.as_ref(), default, window, cx);
         let saved_layout = panels::dump(&area, cx);
         let _subs = vec![
-            cx.observe(&main, |_, _, cx| cx.notify()),
+            cx.observe_in(&main, window, |this: &mut Self, _, window, cx| {
+                this.sync_web(window, cx);
+                cx.notify();
+            }),
             // De los vúmetros, el mezclador sólo muestra si hay señal; el nivel lo pinta `Shell`.
             cx.observe(&meters, |this: &mut Self, meters, cx| {
                 let m = meters.read(cx);
@@ -3418,6 +3478,9 @@ impl Dock {
             app_panels,
             panels,
             saved_layout,
+            web_panels,
+            web_synced,
+            repaint,
             meters,
             meter_slots,
             live: (false, false, false, [None; crate::engine::MAX_SOURCE_METERS], false),
@@ -3436,6 +3499,7 @@ impl Dock {
     fn default_layout(
         main: &Entity<MainView>,
         app_panels: &[Entity<AppPanel>; 7],
+        web: &[Entity<WebPanel>],
         window: &Window,
         cx: &App,
     ) -> gpui_kit::component::dock::DockLayout {
@@ -3446,7 +3510,97 @@ impl Dock {
             bottom: clamp_dock_height(ui.dock_height, window.viewport_size().height.into()) + COLUMN_GAP,
             chat: super::live_panel::PANEL_WIDTH,
         };
-        panels::default_layout(app_panels, &sizes, cx)
+        panels::default_layout(app_panels, web, &sizes, cx)
+    }
+
+    /// El panel de la página `dock`.
+    fn web_panel(
+        dock: &crate::config::WebDock,
+        area: WeakEntity<DockArea>,
+        repaint: &panels::Repaint,
+        cx: &mut Context<Self>,
+    ) -> Entity<WebPanel> {
+        let this = cx.weak_entity();
+        let repaint = repaint.clone();
+        cx.new(|cx| {
+            WebPanel::new(
+                dock,
+                area,
+                move |cx| repaint(cx),
+                Rc::new(move |id, panel, _, cx| {
+                    // Se mira después: si sigue en el dock, sólo se ha rehecho la distribución.
+                    let this = this.clone();
+                    cx.defer(move |cx| {
+                        this.update(cx, |dock, cx| dock.web_closed(id, panel, cx)).ok();
+                    });
+                }),
+                cx,
+            )
+        })
+    }
+
+    /// Un panel web ha salido del dock: si ha sido con su X, queda cerrado.
+    fn web_closed(&mut self, id: u32, panel: gpui_kit::component::dock::PanelId, cx: &mut Context<Self>) {
+        if self.area.read(cx).panel(panel).is_some() {
+            return;
+        }
+        self.web_panels.retain(|page| gpui_kit::component::dock::PanelId::from(page.entity_id()) != panel);
+        self.main.update(cx, |m, cx| {
+            if let Some(dock) = m.config.ui.web_docks.iter_mut().find(|d| d.id == id && d.open) {
+                dock.open = false;
+                m.dirty = true;
+                cx.notify();
+            }
+        });
+        (self.repaint)(cx);
+    }
+
+    /// Pone en el dock los paneles web abiertos en la configuración, quita los
+    /// cerrados o borrados y renombra los que han cambiado.
+    fn sync_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = &self.main.read(cx).config.ui.web_docks;
+        if *wanted == self.web_synced {
+            return;
+        }
+        let wanted = wanted.clone();
+        self.web_synced = wanted.clone();
+        let open = |id: u32| wanted.iter().find(|d| d.id == id && d.open);
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.web_panels).into_iter().partition(|page| open(page.read(cx).id()).is_some());
+        self.web_panels = keep;
+        for page in gone {
+            self.area.update(cx, |area, cx| area.remove_panel(page, window, cx));
+        }
+        for page in &self.web_panels {
+            if let Some(dock) = open(page.read(cx).id()) {
+                page.update(cx, |page, cx| page.update(dock, cx));
+            }
+        }
+        for dock in wanted.iter().filter(|d| d.open) {
+            if !self.web_panels.iter().any(|page| page.read(cx).id() == dock.id) {
+                self.open_web(dock, window, cx);
+            }
+        }
+        (self.repaint)(cx);
+    }
+
+    /// Pone el panel web de pestaña junto al chat (la primera vez, o al reabrirlo).
+    fn open_web(&mut self, dock: &crate::config::WebDock, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::dock::{DockPlacement, InsertTarget, PanelId};
+        let page = Self::web_panel(dock, self.area.downgrade(), &self.repaint, cx);
+        self.web_panels.push(page.clone());
+        let chat = PanelId::from(self.app_panels[PanelKind::Chat as usize].entity_id());
+        let id = PanelId::from(page.entity_id());
+        self.area.update(cx, |area, cx| {
+            area.add_panel(page, DockPlacement::Center, None, window, cx);
+            if let Some(node) = area.layout(DockPlacement::Center).and_then(|tree| tree.find_panel_node(chat)) {
+                area.move_panel(id, InsertTarget::Tabs { node, ix: None, activate: true }, window, cx);
+            }
+        });
+    }
+
+    /// Las páginas de los paneles web, para colocarlas sobre su hueco.
+    fn web_pages(&self) -> Vec<Entity<WebPanel>> {
+        self.web_panels.clone()
     }
 
     /// Vuelve a la distribución de siempre (menú Emisión → Restablecer paneles).
@@ -3457,7 +3611,7 @@ impl Dock {
             m.config.ui.dock_height = 0.;
             m.dirty = true;
         });
-        let default = Self::default_layout(&self.main, &self.app_panels, window, cx);
+        let default = Self::default_layout(&self.main, &self.app_panels, &self.web_panels, window, cx);
         self.area.update(cx, |area, cx| area.set_center(default, window, cx));
         // La de siempre no se guarda: se rehace al arrancar.
         self.saved_layout = panels::dump(&self.area, cx);

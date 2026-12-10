@@ -37,6 +37,7 @@ pub mod text;
 pub mod vision;
 pub mod vt;
 pub mod web;
+pub mod web_dock;
 
 /// Ejecuta código de Rust llamado desde el sistema (callbacks, delegados,
 /// bloques) dentro de un `autoreleasepool`. Un pánico no puede atravesar marcos

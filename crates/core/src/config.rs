@@ -2366,6 +2366,50 @@ pub struct TwitchAccount {
     pub refresh_token: String,
 }
 
+/// Un panel del dock con una página web.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WebDock {
+    /// No cambia nunca: lo usa la distribución guardada.
+    pub id: u32,
+    pub name: String,
+    pub url: String,
+    /// En el dock (cerrado se recuerda para volver a abrirlo).
+    #[serde(default = "yes")]
+    pub open: bool,
+}
+
+impl WebDock {
+    /// La URL tal cual o con `https://` delante si no lleva esquema. `None` si
+    /// no parece una dirección web.
+    pub fn normalize_url(url: &str) -> Option<String> {
+        let url = url.trim();
+        if url.is_empty() || url.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let lower = url.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return Some(url.to_string());
+        }
+        if url.contains("://") || !url.contains('.') && !lower.starts_with("localhost") {
+            return None;
+        }
+        Some(format!("https://{url}"))
+    }
+}
+
+impl UiSettings {
+    /// Añade un panel web (abierto) y devuelve su id.
+    pub fn add_web_dock(&mut self, name: &str, url: &str) -> u32 {
+        let id = self.web_docks.iter().map(|d| d.id + 1).max().unwrap_or(1);
+        let name = match name.trim() {
+            "" => url.trim().to_string(),
+            name => name.to_string(),
+        };
+        self.web_docks.push(WebDock { id, name, url: url.trim().to_string(), open: true });
+        id
+    }
+}
+
 /// Preferencias de la ventana que se recuerdan entre sesiones.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -2379,6 +2423,9 @@ pub struct UiSettings {
     /// ella, la distribución de siempre con `dock_columns` y `dock_height`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dock_layout: Option<serde_json::Value>,
+    /// Paneles con una página web (paneles de plugins, alertas, actividad…).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub web_docks: Vec<WebDock>,
     /// Faders del mezclador en vertical (columnas, como una mesa de mezclas) en
     /// lugar de en horizontal (filas).
     pub mixer_vertical: bool,
@@ -2832,6 +2879,31 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn web_docks_get_fresh_ids_and_clean_urls() {
+        assert_eq!(WebDock::normalize_url(" dashboard.example.com/alerts "), Some("https://dashboard.example.com/alerts".into()));
+        assert_eq!(WebDock::normalize_url("http://localhost:8080"), Some("http://localhost:8080".into()));
+        assert_eq!(WebDock::normalize_url("localhost:3000"), Some("https://localhost:3000".into()));
+        assert_eq!(WebDock::normalize_url("ftp://x.com"), None);
+        assert_eq!(WebDock::normalize_url("no es una url"), None);
+        assert_eq!(WebDock::normalize_url(""), None);
+
+        let mut ui = UiSettings::default();
+        let a = ui.add_web_dock("Alertas", "https://a.example");
+        let b = ui.add_web_dock("  ", "https://b.example");
+        assert_ne!(a, b);
+        assert_eq!(ui.web_docks[1].name, "https://b.example", "sin nombre, la URL");
+        ui.web_docks.remove(0);
+        let c = ui.add_web_dock("C", "https://c.example");
+        assert!(c != a && c != b, "un id nunca se reutiliza mientras haya otro mayor");
+
+        // Lo guardado sin `open` (o de una versión anterior) se abre.
+        let dock: WebDock = serde_json::from_str(r#"{"id":3,"name":"X","url":"https://x.example"}"#).unwrap();
+        assert!(dock.open);
+        let ui: UiSettings = serde_json::from_str("{}").unwrap();
+        assert!(ui.web_docks.is_empty());
+    }
 
     #[test]
     fn youtube_live_page_is_the_connected_channel() {
