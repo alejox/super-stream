@@ -6,7 +6,8 @@
 #
 # El commit de release dispara la GitHub Action de .github/workflows/release.yml:
 # compila la app, crea la etiqueta v0.2.0 y publica la release con el zip, su
-# SHA-256 y las notas sacadas de los commits desde la versión anterior.
+# SHA-256 y las notas sacadas de los commits desde la versión anterior; después
+# añade el instalador y el zip de Windows.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -28,9 +29,12 @@ git rev-parse -q --verify "refs/tags/$TAG" >/dev/null && die "la versión $TAG y
 
 CURRENT=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 if [ "$VERSION" != "$CURRENT" ]; then
-	sed -i '' "1,/^version = /s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+	# La app de Windows lleva la misma versión (la enseñan su .exe y su instalador).
+	for manifest in Cargo.toml crates/app-windows/Cargo.toml; do
+		sed -i '' "1,/^version = /s/^version = \".*\"/version = \"$VERSION\"/" "$manifest"
+	done
 	cargo update --workspace --quiet
-	git add Cargo.toml Cargo.lock
+	git add Cargo.toml crates/app-windows/Cargo.toml Cargo.lock
 	git commit --quiet -m "chore(release): $TAG"
 else
 	# La versión ya está en Cargo.toml (la primera, o una que se subió a mano).

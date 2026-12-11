@@ -7,7 +7,8 @@ redondeado con la rejilla de iconos de macOS. El punto rojo del final es el
 «en directo».
 
 Requiere Pillow.  Uso:
-  ./scripts/make-icon.py            resources/AppIcon.icns, docs/icon.png, web/img/icon.png, web/img/favicon.png
+  ./scripts/make-icon.py            resources/AppIcon.icns, resources/windows/SuperStream.ico,
+                                    docs/icon.png, web/img/icon.png, web/img/favicon.png
   ./scripts/make-icon.py out.png    sólo una vista previa a 1024 px
 """
 import math
@@ -152,7 +153,17 @@ def main() -> None:
     master.resize((64, 64), Image.LANCZOS).save(root / "web" / "img" / "favicon.png")
     out = root / "resources" / "AppIcon.icns"
     master.save(out, format="ICNS", sizes=[(16, 16), (32, 32), (64, 64), (128, 128), (256, 256), (512, 512), (1024, 1024)])
+    windows_icon(master, root / "resources" / "windows" / "SuperStream.ico")
     print(f"Listo: {out}")
+
+
+def windows_icon(master: Image.Image, out: Path) -> None:
+    """Icono de Windows (.exe, instalador, accesos directos): sin el margen de la
+    rejilla de macOS, que en Windows lo haría ver pequeño junto a los demás."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    body = master.crop((84, 84, SIZE - 84, SIZE - 84)).resize((256, 256), Image.LANCZOS)
+    sizes = [(16, 16), (20, 20), (24, 24), (32, 32), (40, 40), (48, 48), (64, 64), (96, 96), (128, 128), (256, 256)]
+    body.save(out, format="ICO", sizes=sizes)
 
 
 if __name__ == "__main__":

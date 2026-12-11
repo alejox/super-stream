@@ -6829,6 +6829,7 @@ dependencies = [
  "bytes",
  "chrono",
  "crossbeam-channel",
+ "embed-resource",
  "gpui-kit",
  "image",
  "log",

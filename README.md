@@ -56,10 +56,12 @@ Medido con el motor de Midulive (el mismo que usa Super Stream) frente a OBS Stu
 
 Requiere macOS 14 o superior con Apple Silicon.
 
-**Windows** está en marcha con un motor propio (Direct3D 11, Media Foundation,
-WASAPI) sobre el mismo núcleo y la misma interfaz: ya captura, compone, emite y
-graba. Cada release incluye `SuperStream-…-windows-x64.zip`; qué funciona y
-qué falta está en [docs/WINDOWS.md](docs/WINDOWS.md).
+**Windows**: descarga `SuperStream-…-windows-x64-setup.exe` de
+[Releases](https://github.com/alejox/super-stream/releases/latest) y ábrelo (no
+pide permisos de administrador), o usa el zip portable. Requiere Windows 10
+1903 o posterior de 64 bits. Tiene su propio motor (Direct3D 11, Media
+Foundation, WASAPI) sobre el mismo núcleo y la misma interfaz; los detalles
+están en [docs/WINDOWS.md](docs/WINDOWS.md).
 
 ## Compilar desde el código
 

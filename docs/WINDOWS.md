@@ -135,9 +135,45 @@ al grabador del núcleo, exactamente igual que en Mac.
 - Preview del lienzo (10 fps) y estadísticas: codificador, GPU, fps, kbps,
   frames perdidos.
 
-## Qué falta (en orden previsto)
+## Instalar
 
-1. Instalador (MSIX o Inno Setup) y firma.
+Cada release trae dos descargas:
+
+- `SuperStream-X.Y.Z-windows-x64-setup.exe`: el instalador. No pide permisos
+  de administrador: se instala para tu usuario en
+  `%LOCALAPPDATA%\Programs\Super Stream` (el primer diálogo deja instalarlo
+  para todos en Archivos de programa). Añade Super Stream al menú Inicio, y si
+  se marca, al escritorio, y se desinstala desde Configuración → Aplicaciones.
+  Si Super Stream está abierto al actualizar, lo cierra antes. Si falta el
+  runtime de WebView2 (la fuente de navegador), ofrece descargarlo.
+- `SuperStream-X.Y.Z-windows-x64.zip`: la versión portable, sin instalar.
+
+Requiere Windows 10 1903 o posterior de 64 bits. La configuración y el
+registro (`%APPDATA%\Super Stream`) se conservan al actualizar y al
+desinstalar.
+
+Mientras el instalador no esté firmado, SmartScreen avisa la primera vez: «Más
+información» → «Ejecutar de todas formas».
+
+### Cómo se empaqueta
+
+`scripts/package-windows.ps1` compila, firma si hay certificado y genera el
+zip y el instalador con [Inno Setup 6](https://jrsoftware.org/isinfo.php)
+(`resources/windows/SuperStream.iss`). El .exe lleva su icono
+(`resources/windows/SuperStream.ico`, generado por `scripts/make-icon.py`) y su
+versión, que pone `crates/app-windows/build.rs`; `scripts/release.sh` sube la
+versión de la app de Mac y la de Windows a la vez.
+
+Para firmar, añade a los secretos del repositorio `SUPERSTREAM_SIGN_PFX` (el
+certificado de firma de código `.pfx` en base64:
+`[Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx"))`) y
+`SUPERSTREAM_SIGN_PASSWORD`. La Action de releases firma entonces el .exe, el
+instalador y el desinstalador con `signtool` (SHA-256 y sello de tiempo); sin
+ellos se publica sin firmar.
+
+## Qué falta
+
+- Firmar las releases (hace falta un certificado de firma de código).
 
 ## Compilar y probar
 
@@ -158,8 +194,15 @@ Sin cliente de YouTube integrado, la ventana «Cuentas» deja pegar uno propio.
 
 El registro queda en `%APPDATA%\Super Stream\superstream.log` junto a la
 configuración. La Action `.github/workflows/windows.yml` compila cada cambio y
-deja `SuperStream-windows-x64.zip` como artefacto; cada release de Mac añade
-también `SuperStream-X.Y.Z-windows-x64.zip`.
+deja el instalador y el zip como artefacto (`SuperStream-windows-x64`); cada
+release de Mac añade también los de Windows con su SHA-256.
+
+Para generar el instalador en local hace falta Inno Setup 6 (el script lo
+instala con winget si no está):
+
+```powershell
+pwsh scripts\package-windows.ps1
+```
 
 Desde Linux o macOS se puede comprobar que todo compila para Windows sin
 tenerlo (`rustup target add x86_64-pc-windows-msvc`):

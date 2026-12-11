@@ -4,7 +4,7 @@ name: Release
 # publica esa versión: compila la app de macOS, crea la etiqueta vX.Y.Z y la
 # release con el zip, su SHA-256 y las notas de los commits desde la versión
 # anterior. Después, el trabajo `windows` compila la app de Windows y añade su
-# zip a la misma release.
+# instalador y su zip portable a la misma release (scripts/package-windows.ps1).
 on:
   push:
     branches: [main]
@@ -97,16 +97,45 @@ jobs:
           SUPERSTREAM_YOUTUBE_CLIENT_SECRET: ${{ secrets.SUPERSTREAM_YOUTUBE_CLIENT_SECRET }}
         run: cargo build --release -p superstream-windows
 
-      - name: Package and attach to the release
+      # Firma con el certificado de SUPERSTREAM_SIGN_PFX (base64) si está en los
+      # secretos del repositorio; si no, sale sin firmar (SmartScreen avisa).
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          SUPERSTREAM_SIGN_PFX: ${{ secrets.SUPERSTREAM_SIGN_PFX }}
+          SUPERSTREAM_SIGN_PASSWORD: ${{ secrets.SUPERSTREAM_SIGN_PASSWORD }}
+        run: ./scripts/package-windows.ps1 -NoBuild -Version $env:VERSION
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SuperStream-${{ needs.release.outputs.version }}-windows-x64
+          path: |
+            dist/SuperStream-*-windows-x64-setup.exe*
+            dist/SuperStream-*-windows-x64.zip*
+          if-no-files-found: error
+
+      - name: Attach to the release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.release.outputs.version }}
+          SIGNED: ${{ secrets.SUPERSTREAM_SIGN_PFX != '' }}
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/superstream.exe dist/SuperStream.exe
-          Copy-Item LICENSE, NOTICE.md, docs/WINDOWS.md dist/
-          $zip = "SuperStream-$env:VERSION-windows-x64.zip"
-          Compress-Archive -Path dist/* -DestinationPath $zip -Force
-          (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip" | Set-Content "$zip.sha256"
-          gh release upload "v$env:VERSION" $zip "$zip.sha256" --clobber
+          $base = "dist/SuperStream-$env:VERSION-windows-x64"
+          gh release upload "v$env:VERSION" "$base-setup.exe" "$base-setup.exe.sha256" "$base.zip" "$base.zip.sha256" --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'gh release upload falló' }
+          # Las notas de la release (las escribe el trabajo de macOS) con cómo instalar en Windows.
+          $notes = gh release view "v$env:VERSION" --json body --jq .body
+          $windows = @(
+            '',
+            '## Windows',
+            '',
+            "Run **SuperStream-$env:VERSION-windows-x64-setup.exe** (no administrator rights needed) or unzip the portable **SuperStream-$env:VERSION-windows-x64.zip**. Requires Windows 10 1903 or later, 64-bit."
+          )
+          if ($env:SIGNED -ne 'true') {
+            $windows += ''
+            $windows += 'The installer is not signed yet, so SmartScreen may warn the first time: click **More info → Run anyway**.'
+          }
+          (@($notes) + $windows) -join "`n" | Set-Content -Encoding utf8 notes.md
+          gh release edit "v$env:VERSION" --notes-file notes.md

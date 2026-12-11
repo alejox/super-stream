@@ -1,7 +1,8 @@
 name: Windows
 
 # Compila Super Stream para Windows en cada cambio que toque el núcleo, la
-# capa de Windows o la app de Windows, y deja el .exe como artefacto.
+# capa de Windows o la app de Windows, y deja el instalador y el zip portable
+# como artefacto.
 on:
   push:
     branches: [main]
@@ -10,6 +11,8 @@ on:
       - "vendor/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "resources/windows/**"
+      - "scripts/package-windows.ps1"
       - ".github/workflows/windows.yml"
   pull_request:
     paths:
@@ -17,6 +20,8 @@ on:
       - "vendor/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "resources/windows/**"
+      - "scripts/package-windows.ps1"
       - ".github/workflows/windows.yml"
   workflow_dispatch:
 
@@ -46,16 +51,17 @@ jobs:
           SUPERSTREAM_YOUTUBE_CLIENT_SECRET: ${{ secrets.SUPERSTREAM_YOUTUBE_CLIENT_SECRET }}
         run: cargo build --release -p superstream-windows
 
+      # Instalador y zip portable (sin firmar: la firma es sólo para las releases).
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/superstream.exe "dist/SuperStream.exe"
-          Copy-Item LICENSE, NOTICE.md, docs/WINDOWS.md dist/
-          Compress-Archive -Path dist/* -DestinationPath SuperStream-windows-x64.zip -Force
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          ./scripts/package-windows.ps1 -NoBuild -Version "$version-dev.${{ github.run_number }}"
 
       - uses: actions/upload-artifact@v4
         with:
           name: SuperStream-windows-x64
-          path: SuperStream-windows-x64.zip
+          path: |
+            dist/SuperStream-*-windows-x64-setup.exe
+            dist/SuperStream-*-windows-x64.zip
           if-no-files-found: error
