@@ -269,6 +269,26 @@ impl Shell {
         .detach();
     }
 
+    /// Un archivo de vídeo (o de sonido) que se repite en bucle; se cambia con el lápiz.
+    fn pick_video(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr("Elegir vídeo", "Choose video").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let name = path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| tr("Vídeo", "Video").into());
+                let kind = SourceKind::Video { path: path.to_string_lossy().to_string(), looping: true, muted: false };
+                this.update(cx, |this, cx| this.add_source(name, kind, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
     /// Añade (`id` vacío) o edita una fuente de navegador.
     fn edit_browser(&mut self, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         let existing = id.and_then(|id| self.config.active_scene().sources.iter().find(|s| s.id == id)).and_then(|s| match &s.kind {
@@ -698,6 +718,7 @@ impl Shell {
                 }
                 menu.separator()
                     .item(item(tr("Imagen…", "Image…").to_string(), "image", weak.clone(), |this, cx| this.pick_image(cx)))
+                    .item(item(tr("Vídeo…", "Video…").to_string(), "film", weak.clone(), |this, cx| this.pick_video(cx)))
                     .item({
                         let weak = weak.clone();
                         PopupMenuItem::new(tr("Navegador…", "Browser…")).icon(Icon::new(IconName::Globe).mr_1()).on_click(move |_, window, cx| {

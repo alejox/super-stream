@@ -37,7 +37,12 @@ pub(super) fn menu() -> Vec<MenuItem> {
 pub(super) fn editable(kind: &SourceKind) -> bool {
     matches!(
         kind,
-        SourceKind::Text { .. } | SourceKind::Countdown(_) | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::TwitchAlerts(_)
+        SourceKind::Text { .. }
+            | SourceKind::Countdown(_)
+            | SourceKind::Chat(_)
+            | SourceKind::ChatFeed(_)
+            | SourceKind::TwitchAlerts(_)
+            | SourceKind::Video { .. }
     )
 }
 
@@ -48,6 +53,9 @@ fn default_name(kind: &SourceKind) -> String {
         SourceKind::Chat(_) => tr("Mensaje del chat", "Chat message").into(),
         SourceKind::ChatFeed(_) => "Chat".into(),
         SourceKind::TwitchAlerts(_) => tr("Alertas de Twitch", "Twitch alerts").into(),
+        SourceKind::Video { path, .. } => {
+            std::path::Path::new(path).file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| tr("Vídeo", "Video").into())
+        }
         _ => String::new(),
     }
 }
@@ -87,8 +95,8 @@ fn format_duration(secs: u64) -> String {
     CountdownFormat::Auto.format(secs)
 }
 
-fn hint(text: &'static str) -> Div {
-    div().text_xs().text_color(gpui_kit::rgb(0x8291AD)).child(text)
+fn hint(text: impl Into<SharedString>) -> Div {
+    div().text_xs().text_color(gpui_kit::rgb(0x8291AD)).child(text.into())
 }
 
 /// Un interruptor con su texto que cambia `draft`.
@@ -158,6 +166,7 @@ impl Shell {
                 inputs.insert("size", field(style.size.to_string(), cx));
                 inputs.insert("duration", field(style.duration_secs.to_string(), cx));
             }
+            SourceKind::Video { .. } => {}
             _ => return,
         }
         let draft = cx.new(|_| kind.clone());
@@ -320,6 +329,25 @@ impl Shell {
                             ))),
                         );
                     tr("Alertas de Twitch", "Twitch alerts")
+                }
+                SourceKind::Video { path, looping, muted } => {
+                    body = body
+                        .child(hint(path.clone()))
+                        .child(toggle("video-loop", tr("Repetir en bucle", "Loop"), *looping, &draft, |k, on| {
+                            if let SourceKind::Video { looping, .. } = k {
+                                *looping = on;
+                            }
+                        }))
+                        .child(toggle("video-mute", tr("Silenciar", "Mute"), *muted, &draft, |k, on| {
+                            if let SourceKind::Video { muted, .. } = k {
+                                *muted = on;
+                            }
+                        }))
+                        .child(hint(tr(
+                            "Su sonido va a la emisión y a la grabación. Oculto no se reproduce: al mostrarlo empieza desde el principio. Sin bucle, se queda en el último fotograma.",
+                            "Its sound goes to the stream and the recording. Hidden, it doesn't play: when shown it starts from the beginning. Without loop, it stays on the last frame.",
+                        )));
+                    tr("Vídeo", "Video")
                 }
                 _ => "",
             };

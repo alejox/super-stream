@@ -1,5 +1,5 @@
-//! Audio: micrófono y sonido del sistema por WASAPI, mezcla a 48 kHz estéreo
-//! y AAC por Media Foundation. El reloj de la mezcla es el del sistema: si una
+//! Audio: micrófono y sonido del sistema por WASAPI, el de los vídeos, mezcla
+//! a 48 kHz estéreo y AAC por Media Foundation. El reloj de la mezcla es el del sistema: si una
 //! captura se queda corta se rellena con silencio, si se adelanta se recorta,
 //! y así el audio nunca se separa del vídeo.
 
@@ -8,6 +8,7 @@ use crate::config::AudioSettings;
 use parking_lot::Mutex;
 use platform::audio::{AacEncoder, AudioCapture, AudioHandler, CHANNELS, SAMPLE_RATE, Source};
 use std::collections::VecDeque;
+use std::sync::Weak;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -68,6 +69,113 @@ impl AudioHandler for Queue {
     }
 }
 
+/// Audio de un vídeo: cada trozo llega con la hora a la que debe sonar y la
+/// mezcla toma justo el que toca a cada bloque, así va a la par de la imagen.
+#[derive(Default)]
+pub struct MediaAudio {
+    queue: Mutex<MediaQueue>,
+    pub muted: AtomicBool,
+}
+
+#[derive(Default)]
+struct MediaQueue {
+    /// Hora del primer fotograma de `samples`.
+    start: Option<Instant>,
+    /// Estéreo intercalado a `SAMPLE_RATE`.
+    samples: VecDeque<f32>,
+}
+
+/// Fotogramas (con signo) que hay de `from` a `to`.
+fn frames_between(from: Instant, to: Instant) -> i64 {
+    let secs = match to.checked_duration_since(from) {
+        Some(d) => d.as_secs_f64(),
+        None => -from.duration_since(to).as_secs_f64(),
+    };
+    (secs * SAMPLE_RATE as f64).round() as i64
+}
+
+fn frames_to_duration(frames: usize) -> Duration {
+    Duration::from_secs_f64(frames as f64 / SAMPLE_RATE as f64)
+}
+
+impl MediaAudio {
+    /// Añade estéreo intercalado que debe sonar a partir de `at`.
+    pub fn push(&self, at: Instant, interleaved: &[f32]) {
+        let channels = CHANNELS as usize;
+        let mut q = self.queue.lock();
+        let mut data = interleaved;
+        match q.start {
+            Some(start) if !q.samples.is_empty() => {
+                let end = start + frames_to_duration(q.samples.len() / channels);
+                let gap = frames_between(end, at);
+                // Hasta 1 ms de desfase es redondeo; más, se rellena o se recorta.
+                if gap.unsigned_abs() > SAMPLE_RATE as u64 {
+                    // Un salto de más de un segundo: se empieza de nuevo.
+                    q.samples.clear();
+                    q.start = Some(at);
+                } else if gap > (SAMPLE_RATE / 1000) as i64 {
+                    q.samples.extend(std::iter::repeat_n(0.0, gap as usize * channels));
+                } else if gap < -((SAMPLE_RATE / 1000) as i64) {
+                    let skip = ((-gap) as usize * channels).min(data.len());
+                    data = &data[skip..];
+                }
+            }
+            _ => {
+                q.samples.clear();
+                q.start = Some(at);
+            }
+        }
+        q.samples.extend(data.iter().copied());
+        // Nunca más de un segundo por delante (un reloj que se adelanta).
+        let max = SAMPLE_RATE as usize * channels;
+        q.samples.truncate(max);
+    }
+
+    pub fn clear(&self) {
+        let mut q = self.queue.lock();
+        q.samples.clear();
+        q.start = None;
+    }
+
+    /// Suma a `out` (estéreo intercalado) lo que suena desde `at`, y lo quita
+    /// de la cola. Silenciado, sólo lo quita.
+    fn mix_into(&self, at: Instant, out: &mut [f32]) {
+        let channels = CHANNELS as usize;
+        let muted = self.muted.load(Ordering::Relaxed);
+        let mut q = self.queue.lock();
+        let Some(start) = q.start else { return };
+        let offset = frames_between(start, at);
+        let mut lead = 0usize;
+        if offset > 0 {
+            // Lo anterior a este bloque ya no suena.
+            let drop = (offset as usize * channels).min(q.samples.len());
+            q.samples.drain(..drop);
+            q.start = Some(start + frames_to_duration(drop / channels));
+            if q.samples.is_empty() {
+                q.start = None;
+                return;
+            }
+        } else if offset < 0 {
+            lead = (-offset) as usize;
+        }
+        let frames = out.len() / channels;
+        if lead >= frames {
+            return;
+        }
+        let take = ((frames - lead) * channels).min(q.samples.len());
+        for (dst, src) in out[lead * channels..].iter_mut().zip(q.samples.drain(..take)) {
+            if !muted {
+                *dst += src;
+            }
+        }
+        let next = q.start.map(|s| s + frames_to_duration(take / channels));
+        q.start = if q.samples.is_empty() { None } else { next };
+    }
+}
+
+/// Las pistas de audio de los vídeos que suenan ahora.
+pub type MediaInputs = Arc<Mutex<Vec<Weak<MediaAudio>>>>;
+
 struct Line {
     _capture: AudioCapture,
     queue: Arc<Queue>,
@@ -84,7 +192,7 @@ fn open(source: Source) -> Option<Line> {
     }
 }
 
-pub fn start(shared: Arc<Shared>, audio: AudioSettings, bitrate_kbps: u32) -> Control {
+pub fn start(shared: Arc<Shared>, media: MediaInputs, audio: AudioSettings, bitrate_kbps: u32) -> Control {
     let control = Control {
         settings: Arc::new(Mutex::new(Settings { audio, bitrate_kbps })),
         dirty: Arc::new(AtomicBool::new(true)),
@@ -92,7 +200,7 @@ pub fn start(shared: Arc<Shared>, audio: AudioSettings, bitrate_kbps: u32) -> Co
         stop: Arc::new(AtomicBool::new(false)),
     };
     let (settings, dirty, levels, stop) = (control.settings.clone(), control.dirty.clone(), control.levels.clone(), control.stop.clone());
-    platform::process::spawn_detached("superstream-audio", move || run(shared, settings, dirty, levels, stop));
+    platform::process::spawn_detached("superstream-audio", move || run(shared, media, settings, dirty, levels, stop));
     control
 }
 
@@ -103,7 +211,7 @@ struct Session {
     base_ms: u32,
 }
 
-fn run(shared: Arc<Shared>, settings: Arc<Mutex<Settings>>, dirty: Arc<AtomicBool>, levels: Arc<Mutex<[f32; 2]>>, stop: Arc<AtomicBool>) {
+fn run(shared: Arc<Shared>, media: MediaInputs, settings: Arc<Mutex<Settings>>, dirty: Arc<AtomicBool>, levels: Arc<Mutex<[f32; 2]>>, stop: Arc<AtomicBool>) {
     let _com = platform::com::ComThread::multithreaded();
     let _mmcss = platform::process::MmcssThread::join("Pro Audio");
     superstream_core::threads::set_current(superstream_core::threads::Priority::Realtime);
@@ -115,6 +223,7 @@ fn run(shared: Arc<Shared>, settings: Arc<Mutex<Settings>>, dirty: Arc<AtomicBoo
     let mut session: Option<Session> = None;
     let mut block = vec![0f32; BLOCK_FRAMES * CHANNELS as usize];
     let mut scratch = vec![0f32; BLOCK_FRAMES * CHANNELS as usize];
+    let mut playing: Vec<Arc<MediaAudio>> = Vec::new();
     while !stop.load(Ordering::Acquire) {
         if dirty.swap(false, Ordering::AcqRel) {
             let next = { let s = settings.lock(); (s.audio.clone(), s.bitrate_kbps) };
@@ -150,6 +259,19 @@ fn run(shared: Arc<Shared>, settings: Arc<Mutex<Settings>>, dirty: Arc<AtomicBoo
                         *dst += src * volume;
                     }
                 }
+            }
+            // Los vídeos, a la hora exacta de este bloque.
+            let at = clock + frames_to_duration(produced as usize);
+            playing.clear();
+            media.lock().retain(|m| match m.upgrade() {
+                Some(m) => {
+                    playing.push(m);
+                    true
+                }
+                None => false,
+            });
+            for input in &playing {
+                input.mix_into(at, &mut block);
             }
             block.iter_mut().for_each(|s| *s = s.clamp(-1.0, 1.0));
             *levels.lock() = peaks;

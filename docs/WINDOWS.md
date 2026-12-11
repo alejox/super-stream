@@ -39,6 +39,7 @@ Todo el código `unsafe` vive en `crates/platform-windows`, el equivalente de
 |---|---|---|
 | Captura de pantalla y ventanas | ScreenCaptureKit | Windows.Graphics.Capture (texturas D3D11, sin pasar por la CPU) |
 | Cámaras | AVFoundation | Media Foundation (Source Reader) |
+| Archivos de vídeo | AVAssetReader | Media Foundation (Source Reader, audio remuestreado a 48 kHz) |
 | Composición | Metal | Direct3D 11 (`compositor.rs`: capas con recorte, opacidad, giro; HLSL) |
 | Conversión a NV12 | Metal | D3D11 Video Processor (en la GPU) |
 | Codificación H.264 | VideoToolbox | Media Foundation Transform por hardware (NVENC, AMF, QuickSync); software si no hay GPU compatible |
@@ -58,6 +59,11 @@ al grabador del núcleo, exactamente igual que en Mac.
 - Escenas (crear, borrar, cambiar con Ctrl+1…9).
 - Fuentes: pantallas, ventanas, cámaras, imágenes (PNG, JPEG, WebP, GIF) y color;
   visibilidad, orden y borrado.
+- Vídeos («Vídeo…» en el + de Fuentes): MP4, MOV, MKV, WMV, AVI y lo que
+  decodifique Windows (también sonidos como MP3 o WAV), con bucle y silencio en
+  el lápiz. La imagen va a su hora y el audio entra en la mezcla al mismo
+  reloj; oculto no se reproduce y al mostrarlo empieza desde el principio. Se
+  decodifica con Media Foundation en un hilo por vídeo.
 - Fuente de navegador («Navegador…» en el + de Fuentes): una URL o un archivo
   HTML local con fondo transparente, tamaño, fps (10–60) y CSS propio, como en
   Mac. Sirve para overlays de StreamElements o Streamlabs y los packs del
@@ -104,11 +110,9 @@ al grabador del núcleo, exactamente igual que en Mac.
 
 ## Qué falta (en orden previsto)
 
-1. **Vídeos como fuente** (Media Foundation Source Reader, igual que las cámaras):
-   hoy se muestran como «Pronto en Windows».
-2. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
-3. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.
-4. Instalador (MSIX o Inno Setup) y firma.
+1. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
+2. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.
+3. Instalador (MSIX o Inno Setup) y firma.
 
 ## Compilar y probar
 

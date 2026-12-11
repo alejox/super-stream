@@ -14,6 +14,7 @@
 //! - [`encoder`]: codificador H.264 por hardware (Media Foundation).
 //! - [`audio`]: micrófonos y audio del sistema (WASAPI) y codificador AAC.
 //! - [`camera`]: cámaras (Media Foundation).
+//! - [`media`]: archivos de vídeo y sonido (Source Reader de Media Foundation).
 //! - [`process`]: prioridades de hilo, memoria y CPU del proceso, idioma.
 //! - [`text`]: tarjetas con texto, formas e imágenes (Direct2D y DirectWrite).
 //! - [`web`]: páginas web fuera de pantalla (WebView2) para la fuente de navegador.
@@ -32,6 +33,7 @@ pub mod compositor;
 pub mod display;
 pub mod encoder;
 pub mod gpu;
+pub mod media;
 pub mod process;
 pub mod text;
 pub mod web;

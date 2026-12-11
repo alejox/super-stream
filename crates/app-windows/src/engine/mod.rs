@@ -1,11 +1,13 @@
 //! Motor de Windows: un hilo de vídeo (captura → compositor D3D11 → NV12 →
-//! H.264 por Media Foundation) y uno de audio (WASAPI → mezcla → AAC). Los
+//! H.264 por Media Foundation), uno de audio (WASAPI y vídeos → mezcla → AAC)
+//! y uno por cada archivo de vídeo que se reproduce. Los
 //! paquetes codificados van al repartidor RTMP y al grabador MP4 del núcleo,
 //! que son los mismos que en macOS.
 
 mod audio;
 mod browser;
 mod cards;
+mod media;
 mod video;
 
 use crate::config::{AudioSettings, ChatHighlight, ChatMessage, Destination, OutputSettings, Scene, TwitchAlert, VideoSettings};
@@ -134,10 +136,12 @@ impl Engine {
             sink: Mutex::new(None),
         });
         let (tx, rx) = unbounded();
-        let audio_control = audio::start(shared.clone(), audio, output.audio_bitrate_kbps);
+        // El audio de los vídeos: el hilo de vídeo los abre y el de audio los mezcla.
+        let media = audio::MediaInputs::default();
+        let audio_control = audio::start(shared.clone(), media.clone(), audio, output.audio_bitrate_kbps);
         let video_shared = shared.clone();
         platform::process::spawn_detached("superstream-video", move || {
-            video::run(rx, video_shared, scene, video, output);
+            video::run(rx, video_shared, media, scene, video, output);
         });
         Self { tx, shared, audio: audio_control }
     }

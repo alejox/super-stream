@@ -192,7 +192,7 @@ fn capture_loop(id: &str, want: (u32, u32), stop: &AtomicBool, handler: &dyn Cam
         }
     };
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    let mut flipped = Vec::<u8>::new();
+    let mut frame = Vec::<u8>::new();
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
@@ -232,21 +232,13 @@ fn capture_loop(id: &str, want: (u32, u32), stop: &AtomicBool, handler: &dyn Cam
                     (ptr, default_stride, len as usize, None)
                 }
             };
+            // Copia opaca y sin relleno (RGB32 no garantiza el alfa; el compositor lo usa).
             let row = width as usize * 4;
-            let data: &[u8] = if pitch < 0 {
-                // De abajo arriba: el puntero apunta a la primera fila visible y el pitch es negativo.
-                let stride = (-pitch) as usize;
-                flipped.clear();
-                flipped.reserve(row * height as usize);
-                for y in 0..height as usize {
-                    let line = std::slice::from_raw_parts(ptr.sub(y * stride), row);
-                    flipped.extend_from_slice(line);
-                }
-                &flipped
-            } else {
-                std::slice::from_raw_parts(ptr, len.min(pitch as usize * height as usize))
-            };
-            handler.frame(&CameraFrame { bgra: data, width, height, stride: if pitch < 0 { row } else { pitch as usize }, pts_100ns: timestamp });
+            let fits = pitch < 0 || len >= pitch as usize * (height as usize).saturating_sub(1) + row;
+            if fits {
+                crate::media::copy_bgrx(ptr, pitch as isize, 0, 0, width as usize, height as usize, &mut frame);
+                handler.frame(&CameraFrame { bgra: &frame, width, height, stride: row, pts_100ns: timestamp });
+            }
             match guard {
                 Some(b2d) => {
                     let _ = b2d.Unlock2D();

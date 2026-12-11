@@ -1,5 +1,5 @@
 //! Hilo de vídeo: mantiene vivas las fuentes de la escena (capturas, cámaras,
-//! imágenes), compone el lienzo a la cadencia del proyecto, lo convierte a
+//! imágenes, vídeos), compone el lienzo a la cadencia del proyecto, lo convierte a
 //! NV12 y lo codifica en H.264 cuando hay emisión o grabación, y deja un frame
 //! BGRA para el preview.
 
@@ -29,7 +29,7 @@ pub(super) type DrawLayer = (Texture, Layer);
 /// Por qué una fuente no se pinta todavía en Windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceSupport {
-    /// Vídeo: pendiente de este motor.
+    /// Un tipo de fuente que este motor aún no pinta.
     NotYet,
     /// La pantalla, ventana o cámara no está (desconectada, cerrada).
     Missing,
@@ -115,6 +115,7 @@ enum Live {
     Capture { _capture: Capture, latest: Arc<Latest> },
     Camera { _camera: CameraCapture, latest: Arc<Latest> },
     Browser { _browser: super::browser::BrowserCapture, latest: Arc<Latest> },
+    Video { player: super::media::VideoPlayer, latest: Arc<Latest> },
     /// Texto, cuenta atrás, chat y alertas: tarjetas que pinta la CPU.
     Card(Box<super::cards::CardSource>),
     Still(Texture),
@@ -124,7 +125,9 @@ enum Live {
 impl Live {
     fn texture(&self) -> Option<Texture> {
         match self {
-            Live::Capture { latest, .. } | Live::Camera { latest, .. } | Live::Browser { latest, .. } => latest.texture(),
+            Live::Capture { latest, .. } | Live::Camera { latest, .. } | Live::Browser { latest, .. } | Live::Video { latest, .. } => {
+                latest.texture()
+            }
             Live::Still(t) => Some(t.clone()),
             Live::Card(_) | Live::Unsupported(_) => None,
         }
@@ -160,6 +163,8 @@ struct Engine {
     output: OutputSettings,
     scene: Scene,
     live: HashMap<u64, (SourceKind, Live)>,
+    /// El audio de los vídeos abiertos, para la mezcla.
+    media: super::audio::MediaInputs,
     overlay: super::cards::Overlay,
     encoding: Option<Encoding>,
     frames: u32,
@@ -169,7 +174,7 @@ struct Engine {
     error: Option<String>,
 }
 
-pub fn run(rx: Receiver<Command>, shared: Arc<Shared>, scene: Scene, video: VideoSettings, output: OutputSettings) {
+pub fn run(rx: Receiver<Command>, shared: Arc<Shared>, media: super::audio::MediaInputs, scene: Scene, video: VideoSettings, output: OutputSettings) {
     let _com = platform::com::ComThread::multithreaded();
     let _mf = match platform::com::MediaFoundation::start() {
         Ok(mf) => Some(mf),
@@ -223,6 +228,7 @@ pub fn run(rx: Receiver<Command>, shared: Arc<Shared>, scene: Scene, video: Vide
         output,
         scene,
         live: HashMap::new(),
+        media,
         overlay: super::cards::Overlay::default(),
         encoding: None,
         frames: 0,
@@ -431,9 +437,19 @@ impl Engine {
 
     /// Crea las fuentes nuevas de la escena y suelta las que ya no están.
     fn rebuild_sources(&mut self) {
-        let wanted: HashMap<u64, SourceKind> = self.scene.sources.iter().map(|s| (s.id, s.kind.clone())).collect();
+        // Un vídeo oculto no se reproduce (ni suena): al mostrarlo empieza de nuevo.
+        let opens = |s: &&Source| s.visible || !matches!(s.kind, SourceKind::Video { .. });
+        let wanted: HashMap<u64, SourceKind> = self.scene.sources.iter().filter(opens).map(|s| (s.id, s.kind.clone())).collect();
         self.live.retain(|id, (kind, live)| {
             let Some(new) = wanted.get(id) else { return false };
+            // Cambiar el bucle o el silencio no reinicia el vídeo.
+            if let (Live::Video { player, .. }, SourceKind::Video { path: old, .. }, SourceKind::Video { path, looping, muted }) = (&*live, &*kind, new)
+                && old == path
+            {
+                player.control().set(*looping, *muted);
+                *kind = new.clone();
+                return true;
+            }
             // El texto, la cuenta atrás y el chat se ponen al día solos: así no
             // parpadean al editarlos ni al arrancar la cuenta.
             if matches!(live, Live::Card(_)) && super::cards::CardSource::keeps(kind, new) {
@@ -443,7 +459,7 @@ impl Engine {
             new == kind && !live.closed()
         });
         for source in &self.scene.sources {
-            if self.live.contains_key(&source.id) {
+            if self.live.contains_key(&source.id) || !wanted.contains_key(&source.id) {
                 continue;
             }
             let live = self.open(source);
@@ -485,6 +501,12 @@ impl Engine {
                     })
             }
             SourceKind::Image { path } => load_image(&self.device, path).map(Live::Still),
+            SourceKind::Video { path, looping, muted } => {
+                let latest = Latest::new(&self.device);
+                let control = Arc::new(super::media::VideoControl::new(*looping, *muted));
+                self.media.lock().push(Arc::downgrade(&control.audio));
+                Ok(Live::Video { player: super::media::VideoPlayer::start(path, latest.clone(), control), latest })
+            }
             SourceKind::Browser(browser) => {
                 let latest = Latest::new(&self.device);
                 Ok(Live::Browser { _browser: super::browser::BrowserCapture::start(browser, latest.clone()), latest })
@@ -669,7 +691,11 @@ impl Engine {
             hardware = enc.encoder.is_hardware();
         }
         let unsupported: Vec<(u64, SourceSupport)> =
-            self.live.iter().filter_map(|(id, (_, l))| match l { Live::Unsupported(s) => Some((*id, *s)), _ => None }).collect();
+            self.live.iter().filter_map(|(id, (_, l))| match l {
+                Live::Unsupported(s) => Some((*id, *s)),
+                Live::Video { player, .. } if player.control().failed() => Some((*id, SourceSupport::Failed)),
+                _ => None,
+            }).collect();
         let guard = self.shared.sink.lock();
         let mut stats = Stats {
             fps: self.fps,
