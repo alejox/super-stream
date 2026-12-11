@@ -16,6 +16,7 @@
 //! - [`camera`]: cámaras (Media Foundation).
 //! - [`media`]: archivos de vídeo y sonido (Source Reader de Media Foundation).
 //! - [`process`]: prioridades de hilo, memoria y CPU del proceso, idioma.
+//! - [`system`]: CPU, memoria, versión de Windows y GPU (para Twitch).
 //! - [`text`]: tarjetas con texto, formas e imágenes (Direct2D y DirectWrite).
 //! - [`web`]: páginas web fuera de pantalla (WebView2) para la fuente de navegador.
 //!
@@ -35,5 +36,6 @@ pub mod encoder;
 pub mod gpu;
 pub mod media;
 pub mod process;
+pub mod system;
 pub mod text;
 pub mod web;

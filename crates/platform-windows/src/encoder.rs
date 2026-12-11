@@ -20,6 +20,16 @@ pub struct H264Config {
     pub keyframe_secs: u32,
     /// Si es `false`, se acepta el codificador de software cuando no hay GPU compatible.
     pub hardware_only: bool,
+    pub profile: H264Profile,
+}
+
+/// Perfil H.264 (Twitch Enhanced Broadcasting lo pide por calidad).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum H264Profile {
+    Baseline,
+    #[default]
+    Main,
+    High,
 }
 
 /// Un frame codificado. `data` va en Annex B: cada NAL precedida de 00 00 00 01.
@@ -107,7 +117,12 @@ impl H264Encoder {
             output.SetUINT64(&MF_MT_FRAME_RATE, pack(config.fps.max(1), 1))?;
             output.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             output.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+            let profile = match config.profile {
+                H264Profile::Baseline => eAVEncH264VProfile_Base,
+                H264Profile::Main => eAVEncH264VProfile_Main,
+                H264Profile::High => eAVEncH264VProfile_High,
+            };
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)?;
             transform.SetOutputType(output_id, &output, 0).map_err(|e| hr_err("SetOutputType(H264)", e.code()))?;
 
             let input = MFCreateMediaType().map_err(|e| hr_err("MFCreateMediaType", e.code()))?;

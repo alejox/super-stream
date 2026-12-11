@@ -189,7 +189,13 @@ impl Device {
 
     /// Conversor BGRA → NV12 por hardware para un tamaño de salida fijo.
     pub fn nv12_converter(&self, width: u32, height: u32) -> Result<Nv12Converter> {
-        Nv12Converter::new(self, width, height)
+        Nv12Converter::new(self, (width, height), width, height)
+    }
+
+    /// Conversor BGRA → NV12 que además reescala de `input` a `width`×`height`
+    /// (las calidades de Twitch Enhanced Broadcasting).
+    pub fn nv12_scaler(&self, input: (u32, u32), width: u32, height: u32) -> Result<Nv12Converter> {
+        Nv12Converter::new(self, input, width, height)
     }
 }
 
@@ -297,14 +303,14 @@ unsafe impl Send for Nv12Converter {}
 unsafe impl Sync for Nv12Converter {}
 
 impl Nv12Converter {
-    fn new(device: &Device, width: u32, height: u32) -> Result<Self> {
+    fn new(device: &Device, input: (u32, u32), width: u32, height: u32) -> Result<Self> {
         let video_device: ID3D11VideoDevice = device.device.cast().context("la GPU no expone ID3D11VideoDevice")?;
         let video_context: ID3D11VideoContext = device.context.cast().context("ID3D11VideoContext")?;
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-            InputWidth: width,
-            InputHeight: height,
+            InputWidth: input.0.max(1),
+            InputHeight: input.1.max(1),
             OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
             OutputWidth: width,
             OutputHeight: height,

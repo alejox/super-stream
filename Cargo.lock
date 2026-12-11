@@ -6833,6 +6833,7 @@ dependencies = [
  "image",
  "log",
  "parking_lot 0.13.0",
+ "serde_json",
  "smallvec",
  "superstream-core",
  "superstream-platform-windows",

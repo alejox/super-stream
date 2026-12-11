@@ -4,16 +4,18 @@
 //! convierte a NV12 y los codifica en H.264 cuando hay emisión o grabación, y
 //! deja un frame BGRA de cada uno para el preview.
 
-use super::{Command, DestInfo, Preview, PreviewImage, Shared, Sink, Stats, VerticalSink};
-use crate::config::{Canvas, Destination, OutputSettings, Scene, Source, SourceKind, VerticalSettings, VideoSettings};
+use super::{Command, DestInfo, EnhancedSink, EnhancedState, Preview, PreviewImage, Shared, Sink, Stats, VerticalSink};
+use crate::config::{
+    Canvas, Destination, H264Profile, OutputSettings, Platform, Scene, Source, SourceKind, VerticalSettings, VideoSettings,
+};
 use crate::i18n::tr;
 use anyhow::{Context, Result};
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use parking_lot::Mutex;
 use platform::camera::{CameraCapture, CameraFrame, CameraHandler};
 use platform::capture::{Capture, FrameHandler, Options, Target};
 use platform::compositor::{Compositor, Layer};
-use platform::encoder::{H264Config, H264Encoder};
+use platform::encoder::{H264Config, H264Encoder, H264Profile as Profile};
 use platform::gpu::{Device, Nv12Converter, Texture};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,8 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use superstream_core::flv::{self, StreamInfo};
 use superstream_core::h264;
-use superstream_core::output::{BroadcastOptions, Broadcaster, KeyframeNeed, KeyframeRequester, OutputWorkers};
+use superstream_core::output::{BroadcastOptions, Broadcaster, DestState, KeyframeNeed, KeyframeRequester, OutputWorkers};
 use superstream_core::recorder::Recorder;
+use superstream_core::twitch::enhanced::{CanvasInfo, Interleaver, Plan};
 
 /// Una textura y dónde se pinta.
 pub(super) type DrawLayer = (Texture, Layer);
@@ -156,6 +159,40 @@ struct Encoding {
     bytes_at: Instant,
 }
 
+/// Adónde van los frames de un codificador.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Out {
+    Main,
+    Vertical,
+    /// Twitch Enhanced Broadcasting, con su número de pista.
+    Enhanced(u8),
+}
+
+/// Las calidades de Twitch Enhanced Broadcasting: un codificador por calidad,
+/// cada uno con su escalador desde el lienzo que le toca.
+struct EnhancedEncoding {
+    /// Con qué se arrancó: para pedir otra configuración si la conexión cae.
+    dest: Destination,
+    tracks: Vec<TrackEncoding>,
+    started: Instant,
+    /// Frames del lienzo desde que empezó.
+    frame: u64,
+    /// Cada cuántos frames codifican todas las calidades a la vez (mcm de los divisores).
+    align: u64,
+    /// Frames entre keyframes: todas las calidades los ponen en los mismos.
+    keyint: u64,
+    keyframe_pending: bool,
+}
+
+struct TrackEncoding {
+    canvas: Canvas,
+    divisor: u32,
+    encoding: Encoding,
+}
+
+/// Respuesta de Twitch: (emisión en que se pidió, destino, plan).
+type EnhancedReply = (u64, Destination, Result<Plan>);
+
 struct Engine {
     rx: Receiver<Command>,
     shared: Arc<Shared>,
@@ -178,6 +215,12 @@ struct Engine {
     vencoding: Option<Encoding>,
     /// Bitrate del lienzo vertical en la emisión en marcha.
     vertical_kbps: u32,
+    enhanced: Option<EnhancedEncoding>,
+    enhanced_state: Option<EnhancedState>,
+    enhanced_tx: Sender<EnhancedReply>,
+    enhanced_rx: Receiver<EnhancedReply>,
+    /// Cambia al detener la emisión: invalida las configuraciones en vuelo.
+    generation: u64,
     frames: u32,
     frames_at: Instant,
     fps: f32,
@@ -238,6 +281,7 @@ pub fn run(
         stats.capture_supported = platform::capture::is_supported();
     }
     let now = Instant::now();
+    let (enhanced_tx, enhanced_rx) = unbounded();
     let mut engine = Engine {
         rx,
         shared,
@@ -256,6 +300,11 @@ pub fn run(
         encoding: None,
         vencoding: None,
         vertical_kbps: 0,
+        enhanced: None,
+        enhanced_state: None,
+        enhanced_tx,
+        enhanced_rx,
+        generation: 0,
         frames: 0,
         frames_at: now,
         fps: 0.0,
@@ -276,6 +325,9 @@ impl Engine {
                     self.stop_all();
                     return;
                 }
+            }
+            while let Ok(reply) = self.enhanced_rx.try_recv() {
+                self.install_enhanced(reply);
             }
             let period = Duration::from_secs_f64(1.0 / self.video.fps.max(1) as f64);
             self.frame(tick);
@@ -301,7 +353,7 @@ impl Engine {
             }
             Command::Video(video, output, vertical) => {
                 // El lienzo vertical no cambia mientras se codifica.
-                if self.vencoding.is_none() {
+                if self.vencoding.is_none() && self.enhanced.is_none() {
                     let wanted = vertical.enabled.then_some((vertical.width, vertical.height));
                     if wanted != self.vcanvas.as_ref().map(|t| t.size()) {
                         self.vcanvas = vertical_canvas(&self.device, &vertical);
@@ -309,7 +361,7 @@ impl Engine {
                     self.vertical = vertical;
                 }
                 let resize = (video.width, video.height) != (self.video.width, self.video.height);
-                if resize && self.encoding.is_none() {
+                if resize && self.encoding.is_none() && self.enhanced.is_none() {
                     match self.device.render_target(video.width, video.height) {
                         Ok(canvas) => self.canvas = canvas,
                         Err(e) => log::error!("Lienzo: {e:#}"),
@@ -368,6 +420,8 @@ impl Engine {
                 record_started: None,
                 keyframe: Arc::new(AtomicBool::new(false)),
                 vertical: None,
+                enhanced: None,
+                enhanced_pending: None,
             }
         })
     }
@@ -384,8 +438,10 @@ impl Engine {
             return;
         }
         let vertical_on = self.vcanvas.is_some();
-        let (vertical, main): (Vec<Destination>, Vec<Destination>) =
+        let (vertical, mut main): (Vec<Destination>, Vec<Destination>) =
             enabled.into_iter().partition(|d| vertical_on && d.canvas == Canvas::Vertical);
+        // Twitch con Enhanced Broadcasting va por su cuenta (sólo uno).
+        let enhanced = main.iter().position(|d| d.platform == Platform::Twitch && d.enhanced).map(|i| main.remove(i));
         let options = || BroadcastOptions {
             hevc: false,
             auto_reconnect: self.output.auto_reconnect,
@@ -396,7 +452,7 @@ impl Engine {
         let shared = self.shared.clone();
         let mut guard = shared.sink.lock();
         let sink = self.ensure_sink(&mut guard);
-        if sink.broadcaster.is_some() || sink.vertical.is_some() {
+        if sink.streaming() {
             return;
         }
         if !main.is_empty() {
@@ -423,9 +479,198 @@ impl Engine {
             sink.vertical = Some(VerticalSink { broadcaster, headers, keyframe });
             self.vertical_kbps = kbps;
         }
+        if let Some(dest) = &enhanced {
+            sink.enhanced_pending = Some(dest.id);
+        }
         sink.stream_started = Some(Instant::now());
+        drop(guard);
         self.error = None;
+        if let Some(dest) = enhanced {
+            self.request_enhanced(dest);
+        }
         log::info!("Emisión a {} destino(s) en horizontal y {} en vertical", main.len(), vertical.len());
+    }
+
+    // ---------- Twitch Enhanced Broadcasting ----------
+
+    /// Pide a Twitch en otro hilo las calidades para `dest`; mientras, aparece «conectando».
+    fn request_enhanced(&mut self, dest: Destination) {
+        self.enhanced_state = Some(EnhancedState::Preparing);
+        let fps = self.video.fps.max(1);
+        let (width, height) = self.canvas.size();
+        let mut canvases = vec![CanvasInfo { canvas: Canvas::Main, width, height, fps }];
+        // Dual Format: también el lienzo vertical.
+        if dest.enhanced_vertical
+            && let Some(v) = &self.vcanvas
+        {
+            let (width, height) = v.size();
+            canvases.push(CanvasInfo { canvas: Canvas::Vertical, width, height, fps });
+        }
+        let (tx, generation) = (self.enhanced_tx.clone(), self.generation);
+        platform::process::spawn_detached("superstream-twitch-enhanced", move || {
+            let plan = super::enhanced::request(dest.key.trim(), &canvases);
+            let _ = tx.send((generation, dest, plan));
+        });
+    }
+
+    fn install_enhanced(&mut self, (generation, dest, plan): EnhancedReply) {
+        // Se detuvo la emisión mientras tanto.
+        if generation != self.generation {
+            return;
+        }
+        let started = {
+            let mut guard = self.shared.sink.lock();
+            let Some(sink) = guard.as_mut().filter(|s| s.enhanced_pending == Some(dest.id)) else { return };
+            sink.enhanced_pending = None;
+            sink.started
+        };
+        match plan.and_then(|plan| self.build_enhanced(&dest, &plan, started).map(|()| plan)) {
+            Ok(plan) => {
+                log::info!("Twitch Enhanced Broadcasting: {}", plan.summary());
+                self.enhanced_state = Some(EnhancedState::Active { summary: plan.summary(), warning: plan.warning });
+            }
+            Err(e) => {
+                // Sin Enhanced Broadcasting, Twitch emite como cualquier otro destino.
+                let reason = format!("{e:#}");
+                log::warn!("Twitch Enhanced Broadcasting no disponible: {reason}");
+                self.enhanced_state = Some(EnhancedState::Fallback(reason));
+                self.add_regular(&dest);
+            }
+        }
+    }
+
+    fn build_enhanced(&mut self, dest: &Destination, plan: &Plan, started: Instant) -> Result<()> {
+        let first = plan.tracks.first().context(tr("Twitch no ha devuelto calidades", "Twitch returned no quality levels"))?;
+        let fps = self.video.fps.max(1);
+        let mut tracks = Vec::with_capacity(plan.tracks.len());
+        for t in &plan.tracks {
+            let source = match t.canvas {
+                Canvas::Main => self.canvas.size(),
+                Canvas::Vertical => self
+                    .vcanvas
+                    .as_ref()
+                    .map(|v| v.size())
+                    .context(tr("El lienzo vertical está apagado", "The vertical canvas is off"))?,
+            };
+            let divisor = t.divisor.max(1);
+            let config = H264Config {
+                width: t.width,
+                height: t.height,
+                fps: (fps / divisor).max(1),
+                bitrate_kbps: t.kbps,
+                keyframe_secs: t.keyint_sec.max(1),
+                hardware_only: false,
+                profile: match t.profile {
+                    H264Profile::Baseline => Profile::Baseline,
+                    H264Profile::Main => Profile::Main,
+                    H264Profile::High => Profile::High,
+                },
+            };
+            let encoder = H264Encoder::new(&self.device, &config).with_context(|| {
+                trf!("No se pudo crear el codificador de {}×{}", "Could not create the {}×{} encoder", t.width, t.height)
+            })?;
+            log::info!(
+                "Twitch {}×{} a {} fps y {} kbps: {} ({})",
+                t.width,
+                t.height,
+                config.fps,
+                t.kbps,
+                encoder.name(),
+                if encoder.is_hardware() { "hardware" } else { "software" }
+            );
+            let converter = self.device.nv12_scaler(source, t.width, t.height)?;
+            let nv12 = self.device.nv12_target(t.width, t.height)?;
+            let encoding = Encoding { encoder, converter, nv12, avcc: None, started, bytes: 0, bytes_at: Instant::now() };
+            tracks.push(TrackEncoding { canvas: t.canvas, divisor, encoding });
+        }
+        let align = tracks.iter().fold(1u64, |a, t| lcm(a, t.divisor as u64));
+        let keyint = (fps as u64 * first.keyint_sec.max(1) as u64).div_ceil(align) * align;
+
+        let mut headers = superstream_core::output::Headers::default();
+        headers.update(&flv::metadata_packet(&StreamInfo {
+            width: first.width,
+            height: first.height,
+            fps: (fps / first.divisor.max(1)).max(1),
+            video_kbps: first.kbps,
+            audio_kbps: self.output.audio_bitrate_kbps,
+            hevc: false,
+        }));
+        headers.update(&flv::audio_sequence_header());
+        let target = Destination { server: plan.server.clone(), key: plan.key.clone(), ..dest.clone() };
+        let options = BroadcastOptions {
+            // Sin `fourCcList`: cada paquete multipista lleva el FourCC de su códec.
+            hevc: false,
+            auto_reconnect: self.output.auto_reconnect,
+            // Unos 35 s de reintentos; después se pide otra configuración a Twitch.
+            max_reconnect_attempts: Some(self.output.max_reconnect_attempts.min(6)),
+            video_tracks: tracks.len(),
+        };
+        let mut guard = self.shared.sink.lock();
+        // La emisión se detuvo mientras se abrían los codificadores.
+        let Some(sink) = guard.as_mut().filter(|s| s.started == started) else { return Ok(()) };
+        let keyframe = Arc::new(AtomicBool::new(true));
+        let broadcaster =
+            Broadcaster::start(sink.workers.clone(), &[target], options, headers.clone(), Self::requester(&keyframe));
+        sink.enhanced = Some(EnhancedSink {
+            broadcaster,
+            headers,
+            interleaver: Interleaver::new(tracks.len()),
+            keyframe,
+        });
+        drop(guard);
+        self.enhanced =
+            Some(EnhancedEncoding { dest: dest.clone(), tracks, started, frame: 0, align, keyint, keyframe_pending: true });
+        Ok(())
+    }
+
+    /// Twitch como un destino normal del lienzo principal.
+    fn add_regular(&mut self, dest: &Destination) {
+        let mut guard = self.shared.sink.lock();
+        let Some(sink) = guard.as_mut() else { return };
+        match &mut sink.broadcaster {
+            Some(b) => b.add(dest),
+            None => {
+                let options = BroadcastOptions {
+                    hevc: false,
+                    auto_reconnect: self.output.auto_reconnect,
+                    max_reconnect_attempts: None,
+                    video_tracks: 1,
+                };
+                let requester = Self::requester(&sink.keyframe);
+                sink.broadcaster =
+                    Some(Broadcaster::start(sink.workers.clone(), std::slice::from_ref(dest), options, sink.headers.clone(), requester));
+            }
+        }
+        sink.keyframe.store(true, Ordering::Release);
+    }
+
+    /// Si la conexión multipista agotó sus reintentos (la ingesta de Twitch
+    /// caída un rato o una autorización caducada), se pide otra configuración
+    /// y se vuelve a conectar. Sin esto Twitch se quedaría fuera el resto del directo.
+    fn revive_enhanced(&mut self) {
+        if !self.output.auto_reconnect {
+            return;
+        }
+        let Some(e) = &self.enhanced else { return };
+        let dest = e.dest.clone();
+        {
+            let mut guard = self.shared.sink.lock();
+            let Some(sink) = guard.as_mut() else { return };
+            let failed = sink
+                .enhanced
+                .as_ref()
+                .is_some_and(|e| e.broadcaster.statuses().iter().any(|s| matches!(s.state(), DestState::Failed(_))));
+            if !failed {
+                return;
+            }
+            if let Some(e) = sink.enhanced.take() {
+                e.broadcaster.stop();
+            }
+            sink.enhanced_pending = Some(dest.id);
+        }
+        self.enhanced = None;
+        log::warn!("{}: la conexión no se recuperó; se vuelve a pedir la configuración a Twitch", dest.name);
+        self.request_enhanced(dest);
     }
 
     fn stop_stream(&mut self) {
@@ -438,7 +683,14 @@ impl Engine {
             if let Some(v) = sink.vertical.take() {
                 v.broadcaster.stop();
             }
+            if let Some(e) = sink.enhanced.take() {
+                e.broadcaster.stop();
+            }
+            sink.enhanced_pending = None;
             sink.stream_started = None;
+            self.generation += 1;
+            self.enhanced = None;
+            self.enhanced_state = None;
             if !sink.active() {
                 let workers = guard.take().map(|s| s.workers);
                 drop(guard);
@@ -632,6 +884,7 @@ impl Engine {
             self.fps = self.frames as f32 / self.frames_at.elapsed().as_secs_f32();
             self.frames = 0;
             self.frames_at = Instant::now();
+            self.revive_enhanced();
             self.publish_stats();
         }
     }
@@ -643,14 +896,20 @@ impl Engine {
             guard.as_ref().filter(|s| s.active()).map(|s| {
                 let vertical = s.vertical.as_ref().map(|v| v.keyframe.swap(false, Ordering::AcqRel));
                 let main = s.main_active().then(|| s.keyframe.swap(false, Ordering::AcqRel));
-                (s.started, main, vertical)
+                let enhanced = s.enhanced.as_ref().map(|e| e.keyframe.swap(false, Ordering::AcqRel));
+                (s.started, main, vertical, enhanced)
             })
         };
-        let Some((started, main, vertical)) = state else {
+        let Some((started, main, vertical, enhanced)) = state else {
             self.encoding = None;
             self.vencoding = None;
+            self.enhanced = None;
             return;
         };
+        match enhanced {
+            Some(keyframe) => self.encode_enhanced(started, keyframe),
+            None => self.enhanced = None,
+        }
         match main {
             Some(keyframe) => self.encode_canvas(Canvas::Main, started, keyframe),
             None => self.encoding = None,
@@ -699,7 +958,8 @@ impl Engine {
             }
         }
         let Some(mut enc) = enc else { return };
-        self.encode_with(&mut enc, &target, vertical, keyframe);
+        let pts = (enc.started.elapsed().as_nanos() / 100) as i64;
+        self.encode_with(&mut enc, &target, if vertical { Out::Vertical } else { Out::Main }, pts, keyframe);
         if vertical {
             self.vencoding = Some(enc);
         } else {
@@ -707,7 +967,39 @@ impl Engine {
         }
     }
 
-    fn encode_with(&self, enc: &mut Encoding, canvas: &Texture, vertical: bool, keyframe: bool) {
+    /// Codifica las calidades de Twitch que tocan en este frame, todas con el mismo tiempo.
+    fn encode_enhanced(&mut self, started: Instant, keyframe: bool) {
+        let Some(mut e) = self.enhanced.take() else { return };
+        if e.started != started {
+            return;
+        }
+        e.keyframe_pending |= keyframe;
+        let frame = e.frame;
+        e.frame += 1;
+        // Los keyframes, sólo en frames que codifican todas las calidades.
+        let aligned = frame % e.align == 0;
+        let force = aligned && (e.keyframe_pending || frame % e.keyint == 0);
+        if force {
+            e.keyframe_pending = false;
+        }
+        let pts = (started.elapsed().as_nanos() / 100) as i64;
+        for (track, t) in e.tracks.iter_mut().enumerate() {
+            if frame % t.divisor as u64 != 0 {
+                continue;
+            }
+            let texture = match t.canvas {
+                Canvas::Main => self.canvas.clone(),
+                Canvas::Vertical => match &self.vcanvas {
+                    Some(v) => v.clone(),
+                    None => continue,
+                },
+            };
+            self.encode_with(&mut t.encoding, &texture, Out::Enhanced(track as u8), pts, force);
+        }
+        self.enhanced = Some(e);
+    }
+
+    fn encode_with(&self, enc: &mut Encoding, canvas: &Texture, out: Out, pts: i64, keyframe: bool) {
         if keyframe {
             enc.encoder.request_keyframe();
         }
@@ -715,7 +1007,6 @@ impl Engine {
             log::warn!("NV12: {e:#}");
             return;
         }
-        let pts = (enc.started.elapsed().as_nanos() / 100) as i64;
         let frames = match enc.encoder.encode(&enc.nv12, pts) {
             Ok(frames) => frames,
             Err(e) => {
@@ -728,13 +1019,21 @@ impl Engine {
         }
         let mut guard = self.shared.sink.lock();
         let Some(sink) = guard.as_mut() else { return };
-        let push = |sink: &mut Sink, pkt: &flv::MediaPacket| if vertical { sink.push_vertical(pkt) } else { sink.push(pkt) };
+        let push = |sink: &mut Sink, pkt: &flv::MediaPacket| match out {
+            Out::Main => sink.push(pkt),
+            Out::Vertical => sink.push_vertical(pkt),
+            Out::Enhanced(_) => sink.push_enhanced(pkt),
+        };
+        let track = match out {
+            Out::Enhanced(track) => track,
+            Out::Main | Out::Vertical => 0,
+        };
         for frame in frames {
             let mut unit = h264::parse_access_unit(&frame.data);
             if let (Some(sps), Some(pps)) = (&unit.sps, &unit.pps) {
                 let avcc = h264::decoder_configuration(sps, pps);
                 if enc.avcc.as_ref() != Some(&avcc) {
-                    push(sink, &flv::video_sequence_header_track(&avcc, false, 0));
+                    push(sink, &flv::video_sequence_header_track(&avcc, false, track));
                     enc.avcc = Some(avcc);
                 }
             }
@@ -746,7 +1045,7 @@ impl Engine {
             let cts_ms = ((frame.pts_100ns - frame.dts_100ns) / 10_000) as i32;
             let len = h264::avcc_len(&unit);
             enc.bytes += len as u64;
-            if let Some(pkt) = flv::video_frame_track(len, frame.keyframe, ts_ms, cts_ms, false, 0, |dst| {
+            if let Some(pkt) = flv::video_frame_track(len, frame.keyframe, ts_ms, cts_ms, false, track, |dst| {
                 h264::write_avcc(&unit, dst);
                 true
             }) {
@@ -763,6 +1062,7 @@ impl Engine {
             bitrate_kbps,
             keyframe_secs: self.output.keyframe_interval_sec.max(1),
             hardware_only: false,
+            profile: Profile::Main,
         };
         let encoder = H264Encoder::new(&self.device, &config)?;
         let converter = self.device.nv12_converter(config.width, config.height)?;
@@ -792,8 +1092,9 @@ impl Engine {
         let mut kbps = 0;
         let mut encoder = String::new();
         let mut hardware = false;
-        // Los kbps suman los dos lienzos; el codificador es el del primero que haya.
-        for enc in [&mut self.encoding, &mut self.vencoding].into_iter().flatten() {
+        // Los kbps suman los lienzos y las calidades de Twitch; el codificador es el del primero que haya.
+        let tracks = self.enhanced.iter_mut().flat_map(|e| e.tracks.iter_mut().map(|t| &mut t.encoding));
+        for enc in [&mut self.encoding, &mut self.vencoding].into_iter().flatten().chain(tracks) {
             let secs = enc.bytes_at.elapsed().as_secs_f64().max(0.001);
             kbps += (enc.bytes as f64 * 8.0 / 1000.0 / secs) as u32;
             enc.bytes = 0;
@@ -816,22 +1117,27 @@ impl Engine {
             encoder,
             hardware,
             error: self.error.clone(),
+            enhanced: self.enhanced_state.clone(),
             unsupported,
             native: self.live.iter().filter_map(|(id, (_, l))| l.texture().map(|t| (*id, t.size()))).collect(),
             ..Stats::default()
         };
         if let Some(sink) = guard.as_ref() {
-            stats.streaming = sink.broadcaster.is_some() || sink.vertical.is_some();
+            stats.streaming = sink.streaming();
             stats.recording = sink.recorder.is_some();
             stats.stream_secs = sink.stream_started.map_or(0, |t| t.elapsed().as_secs());
             stats.record_secs = sink.record_started.map_or(0, |t| t.elapsed().as_secs());
-            for b in sink.broadcaster.iter().chain(sink.vertical.as_ref().map(|v| &v.broadcaster)) {
+            let enhanced = sink.enhanced.as_ref().map(|e| &e.broadcaster);
+            for b in sink.broadcaster.iter().chain(sink.vertical.as_ref().map(|v| &v.broadcaster)).chain(enhanced) {
                 stats.destinations.extend(b.statuses().iter().map(|s| DestInfo {
                         id: s.id,
                         state: s.state(),
                         kbps: s.kbps.load(Ordering::Relaxed),
                     dropped: s.dropped_frames.load(Ordering::Relaxed),
                 }));
+            }
+            if let Some(id) = sink.enhanced_pending {
+                stats.destinations.push(DestInfo { id, state: DestState::Connecting, kbps: 0, dropped: 0 });
             }
             if let Some(r) = &sink.recorder {
                 stats.record_path = Some(r.path.display().to_string());
@@ -920,4 +1226,12 @@ fn load_image(device: &Device, path: &str) -> Result<Texture> {
     let mut bgra = image.into_raw();
     crate::cards::premultiply_to_bgra(&mut bgra);
     device.texture_from_bgra(w, h, &bgra, w as usize * 4)
+}
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+fn lcm(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { a.max(b) } else { a / gcd(a, b) * b }
 }

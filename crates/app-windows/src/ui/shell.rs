@@ -7,7 +7,7 @@ use super::bot::{BotEdited, BotEditor};
 use super::chat::{Chat, ChatNotice};
 use super::{format_bytes, format_clock, icon, palette};
 use crate::config::{BROWSER_FPS, BrowserSource, Canvas, Config, Destination, Platform, Scene, SourceKind, VERTICAL_RESOLUTIONS};
-use crate::engine::{Command, Engine, SourceSupport, Stats};
+use crate::engine::{Command, EnhancedState, Engine, SourceSupport, Stats};
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
@@ -28,6 +28,7 @@ use superstream_core::output::DestState;
 mod accounts;
 mod preview;
 mod sources;
+mod twitch;
 
 const TOP_HEIGHT: f32 = 40.;
 const STATUS_HEIGHT: f32 = 28.;
@@ -495,8 +496,21 @@ impl Shell {
         let key = field(&dest.key, tr("Clave de emisión", "Stream key"), cx);
         let shell = cx.entity().downgrade();
         let platform = dest.platform;
-        window.open_dialog(cx, move |dialog, _, _| {
+        let twitch = (platform == Platform::Twitch).then(|| {
+            cx.new(|_| twitch::TwitchOptions { enhanced: dest.enhanced, dual: dest.enhanced_vertical, test: dest.bandwidth_test })
+        });
+        let on_vertical = self.config.vertical.enabled && dest.canvas == Canvas::Vertical;
+        window.open_dialog(cx, move |dialog, _, cx| {
             let (name2, server2, key2, shell) = (name.clone(), server.clone(), key.clone(), shell.clone());
+            let twitch2 = twitch.clone();
+            // Cómo va Enhanced Broadcasting, si se está emitiendo.
+            let (vertical_on, live) = shell
+                .upgrade()
+                .map(|s| {
+                    let s = s.read(cx);
+                    (s.config.vertical.enabled, s.stats.streaming.then(|| s.stats.enhanced.clone()).flatten())
+                })
+                .unwrap_or_default();
             dialog
                 .title(trf!("Destino: {}", "Destination: {}", platform.label()))
                 .w(px(460.))
@@ -511,7 +525,8 @@ impl Shell {
                                 "Twitch y YouTube: conecta tu cuenta en «Cuentas» y la clave se pone sola, o pégala aquí desde tu panel de creador.",
                                 "Twitch and YouTube: connect your account in “Accounts” and the key is filled in for you, or paste it here from your creator dashboard.",
                             )),
-                        ),
+                        )
+                        .when_some(twitch.as_ref(), |el, draft| el.child(twitch::options(draft, vertical_on, on_vertical, live, cx))),
                 )
                 .footer(
                     DialogFooter::new()
@@ -521,6 +536,7 @@ impl Shell {
                 .on_ok(move |_, _, cx| {
                     let (name, server, key) =
                         (name2.read(cx).value().to_string(), server2.read(cx).value().to_string(), key2.read(cx).value().to_string());
+                    let twitch = twitch2.as_ref().map(|t| *t.read(cx));
                     shell
                         .update(cx, |this, cx| {
                             if let Some(d) = this.config.destinations.iter_mut().find(|d| d.id == id) {
@@ -528,6 +544,11 @@ impl Shell {
                                 d.server = server.trim().to_string();
                                 d.key = key.trim().to_string();
                                 d.enabled = d.enabled || !d.key.is_empty();
+                                if let Some(t) = twitch {
+                                    d.enhanced = t.enhanced;
+                                    d.enhanced_vertical = t.dual;
+                                    d.bandwidth_test = t.test;
+                                }
                             }
                             this.save();
                             cx.notify();
@@ -550,7 +571,8 @@ impl Shell {
                 .destinations
                 .iter()
                 .map(|d| {
-                    let mut d = d.clone();
+                    // En modo prueba, la clave lleva `bandwidthtest=true`.
+                    let mut d = d.for_stream();
                     d.canvas = self.config.dest_canvas(&d);
                     d
                 })
@@ -1036,13 +1058,31 @@ impl Shell {
             let id = dest.id;
             let vertical = vertical_on && dest.canvas == Canvas::Vertical;
             let info = live.iter().find(|d| d.id == id);
+            // Twitch con Enhanced Broadcasting lleva sus propios codificadores.
+            let enhanced = dest.uses_enhanced(&self.config);
+            let enhanced_state = if enhanced && streaming { self.stats.enhanced.clone() } else { None };
+            let on_air = if dest.test_mode() { tr("Prueba (no público)", "Test (not public)") } else { tr("En directo", "Live") };
             let (dot, status) = match info.map(|d| &d.state) {
-                Some(DestState::Live) => (palette::ok(), trf!("En directo · {} kbps", "Live · {} kbps", info.map_or(0, |d| d.kbps))),
+                Some(DestState::Live) => {
+                    let kbps = info.map_or(0, |d| d.kbps);
+                    match &enhanced_state {
+                        Some(EnhancedState::Active { summary, .. }) => (palette::ok(), format!("{on_air} · {summary} · {kbps} kbps")),
+                        Some(EnhancedState::Fallback(_)) => {
+                            (palette::warn(), trf!("{on_air} · {kbps} kbps · sin Enhanced", "{on_air} · {kbps} kbps · no Enhanced"))
+                        }
+                        _ => (palette::ok(), format!("{on_air} · {kbps} kbps")),
+                    }
+                }
+                Some(DestState::Connecting) if enhanced_state == Some(EnhancedState::Preparing) => {
+                    (palette::warn(), tr("Pidiendo calidades a Twitch…", "Asking Twitch for qualities…").to_string())
+                }
                 Some(DestState::Connecting) => (palette::warn(), tr("Conectando…", "Connecting…").to_string()),
                 Some(DestState::Reconnecting { attempt, .. }) => (palette::warn(), trf!("Reconectando ({attempt})", "Reconnecting ({attempt})")),
                 Some(DestState::Failed(e)) => (palette::live(), e.clone()),
                 Some(DestState::Stopped) => (theme.muted_foreground, tr("Detenido", "Stopped").to_string()),
                 None if dest.key.is_empty() => (theme.muted_foreground, tr("Sin clave de emisión", "No stream key").to_string()),
+                None if dest.test_mode() => (palette::warn(), tr("Listo · modo prueba", "Ready · test mode").to_string()),
+                None if enhanced => (theme.muted_foreground, tr("Listo · Enhanced Broadcasting", "Ready · Enhanced Broadcasting").to_string()),
                 None => (theme.muted_foreground, dest.server.clone()),
             };
             h_flex()

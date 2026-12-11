@@ -42,7 +42,7 @@ Todo el código `unsafe` vive en `crates/platform-windows`, el equivalente de
 | Archivos de vídeo | AVAssetReader | Media Foundation (Source Reader, audio remuestreado a 48 kHz) |
 | Composición | Metal | Direct3D 11 (`compositor.rs`: capas con recorte, opacidad, giro; HLSL) |
 | Conversión a NV12 | Metal | D3D11 Video Processor (en la GPU) |
-| Codificación H.264 | VideoToolbox | Media Foundation Transform por hardware (NVENC, AMF, QuickSync); software si no hay GPU compatible |
+| Codificación H.264 | VideoToolbox | Media Foundation Transform por hardware (NVENC, AMF, QuickSync); software si no hay GPU compatible. Uno por lienzo y uno por calidad de Twitch |
 | Audio | Core Audio | WASAPI (micrófono y *loopback* del sistema) → mezcla a 48 kHz → AAC (Media Foundation) |
 | Prioridad en tiempo real | QoS de Darwin | MMCSS («Games», «Pro Audio») y prioridades de hilo |
 
@@ -101,6 +101,18 @@ al grabador del núcleo, exactamente igual que en Mac.
 - Mezclador: micrófono y sonido del sistema con volumen, silencio y vúmetro.
 - Destinos RTMP/RTMPS (Twitch, YouTube, Kick, TikTok, Instagram, X o un servidor
   propio); emisión a varios a la vez con reconexión.
+- Twitch Enhanced Broadcasting (lápiz del destino de Twitch), como en Mac:
+  antes de emitir se pregunta a Twitch qué calidades quiere según el equipo
+  (CPU, memoria, Windows y GPU con su driver), se codifica cada una con su
+  propio codificador H.264 por hardware (el Video Processor escala el lienzo
+  a cada tamaño en la GPU) y van todas, con el audio, por una única conexión
+  Enhanced RTMP multipista. Todas ponen los keyframes en los mismos frames.
+  Con Dual Format va también el lienzo vertical. Si Twitch no lo permite o un
+  codificador no se abre, Twitch recibe la emisión normal; si la conexión no
+  se recupera, se vuelve a pedir la configuración. Windows sólo ofrece H.264
+  (sin HEVC ni AV1). El modo prueba (`bandwidthtest`) está en el mismo
+  diálogo. La lógica común (petición, plan e intercalado) está en
+  `crates/core/src/twitch/enhanced.rs`.
 - Cuentas de Twitch y YouTube (botón «Cuentas» en Destinos o en la barra de
   título): Twitch con el código de su página y YouTube autorizando en el
   navegador. La clave de emisión se pone sola en su destino y la sesión se
@@ -125,8 +137,7 @@ al grabador del núcleo, exactamente igual que en Mac.
 
 ## Qué falta (en orden previsto)
 
-1. **Twitch Enhanced Broadcasting** (varias calidades por una conexión).
-2. Instalador (MSIX o Inno Setup) y firma.
+1. Instalador (MSIX o Inno Setup) y firma.
 
 ## Compilar y probar
 

@@ -7,6 +7,7 @@
 mod audio;
 mod browser;
 mod cards;
+mod enhanced;
 mod media;
 mod video;
 
@@ -19,6 +20,9 @@ use std::time::Instant;
 use superstream_core::flv::{MediaPacket, StreamInfo};
 use superstream_core::output::{Broadcaster, DestState, Headers, OutputWorkers};
 use superstream_core::recorder::Recorder;
+use superstream_core::twitch::enhanced::Interleaver;
+
+pub use superstream_core::twitch::enhanced::EnhancedState;
 
 pub use video::SourceSupport;
 
@@ -76,6 +80,8 @@ pub struct Stats {
     pub unsupported: Vec<(u64, SourceSupport)>,
     /// Tamaño original de la imagen de cada fuente (para recortarla y ajustarla).
     pub native: Vec<(u64, (u32, u32))>,
+    /// Twitch Enhanced Broadcasting en la emisión en curso.
+    pub enhanced: Option<EnhancedState>,
 }
 
 /// Una imagen del preview (BGRA, sin stride).
@@ -102,6 +108,26 @@ pub struct VerticalSink {
     pub keyframe: Arc<AtomicBool>,
 }
 
+/// Twitch con Enhanced Broadcasting: varias calidades por una conexión multipista.
+pub struct EnhancedSink {
+    pub broadcaster: Broadcaster,
+    pub headers: Headers,
+    /// Ordena por tiempo el audio y las calidades (la conexión los espera en orden).
+    pub interleaver: Interleaver,
+    pub keyframe: Arc<AtomicBool>,
+}
+
+impl EnhancedSink {
+    fn push(&mut self, pkt: &MediaPacket) {
+        let Self { broadcaster, headers, interleaver, .. } = self;
+        let broadcaster = &*broadcaster;
+        interleaver.push_with(pkt.clone(), Instant::now(), |track| broadcaster.late_video(track), |p| {
+            headers.update(&p);
+            broadcaster.push(&p);
+        });
+    }
+}
+
 /// La emisión y la grabación en marcha: comparten codificador y cabeceras.
 pub struct Sink {
     pub broadcaster: Option<Broadcaster>,
@@ -116,11 +142,20 @@ pub struct Sink {
     pub keyframe: Arc<AtomicBool>,
     /// Los destinos del lienzo vertical, si hay alguno emitiendo.
     pub vertical: Option<VerticalSink>,
+    /// Twitch con Enhanced Broadcasting, ya conectando.
+    pub enhanced: Option<EnhancedSink>,
+    /// Twitch con Enhanced Broadcasting, esperando su configuración (id del destino).
+    pub enhanced_pending: Option<u64>,
 }
 
 impl Sink {
     fn active(&self) -> bool {
-        self.main_active() || self.vertical.is_some()
+        self.main_active() || self.streaming()
+    }
+
+    /// Hay emisión (a cualquier lienzo, o Twitch preparándose).
+    fn streaming(&self) -> bool {
+        self.broadcaster.is_some() || self.vertical.is_some() || self.enhanced.is_some() || self.enhanced_pending.is_some()
     }
 
     /// Algo usa el lienzo principal (emisión o grabación).
@@ -128,10 +163,17 @@ impl Sink {
         self.broadcaster.is_some() || self.recorder.is_some()
     }
 
-    /// El audio va a los dos lienzos.
+    /// El audio va a los dos lienzos y a Twitch.
     fn push_audio(&mut self, pkt: &MediaPacket) {
         self.push(pkt);
         self.push_vertical(pkt);
+        self.push_enhanced(pkt);
+    }
+
+    fn push_enhanced(&mut self, pkt: &MediaPacket) {
+        if let Some(e) = &mut self.enhanced {
+            e.push(pkt);
+        }
     }
 
     fn push_vertical(&mut self, pkt: &MediaPacket) {

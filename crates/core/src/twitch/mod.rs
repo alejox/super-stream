@@ -4,6 +4,7 @@
 pub mod api;
 pub mod chat;
 pub mod commands;
+pub mod enhanced;
 pub mod http;
 pub mod third_party;
 
