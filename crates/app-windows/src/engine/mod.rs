@@ -74,6 +74,8 @@ pub struct Stats {
     pub error: Option<String>,
     /// Fuentes de la escena que este motor aún no pinta (id → por qué).
     pub unsupported: Vec<(u64, SourceSupport)>,
+    /// Tamaño original de la imagen de cada fuente (para recortarla y ajustarla).
+    pub native: Vec<(u64, (u32, u32))>,
 }
 
 /// Una imagen del preview (BGRA, sin stride).

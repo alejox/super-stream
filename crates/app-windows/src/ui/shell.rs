@@ -26,6 +26,7 @@ use std::time::Duration;
 use superstream_core::output::DestState;
 
 mod accounts;
+mod preview;
 mod sources;
 
 const TOP_HEIGHT: f32 = 40.;
@@ -69,6 +70,14 @@ pub struct Shell {
     chat: Entity<Chat>,
     /// La ventana del bot abierta y su aviso de cambios.
     bot_editor: Option<Subscription>,
+    /// Lienzo que se edita en el preview (el último que se pulsó).
+    editing: Canvas,
+    drag: Option<preview::Drag>,
+    /// Guías del imán del arrastre en curso (coordenadas de lienzo).
+    guides: Vec<superstream_core::snap::Guide>,
+    /// Dónde se pintó el escenario del preview (para pasar del ratón al lienzo).
+    stage_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    preview_focus: FocusHandle,
     /// Qué cuentas atrás se veían: las que pasan a verse arrancan solas.
     countdowns_shown: std::collections::HashMap<u64, bool>,
     _subscriptions: Vec<Subscription>,
@@ -124,6 +133,11 @@ impl Shell {
         let countdowns_shown = sources::countdowns_shown(&config);
         let mut this = Self {
             countdowns_shown,
+            editing: Canvas::Main,
+            drag: None,
+            guides: Vec::new(),
+            stage_bounds: Default::default(),
+            preview_focus: cx.focus_handle(),
             config,
             engine,
             stats: Stats::default(),
@@ -1226,35 +1240,7 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .child(match &self.preview {
-                    Some(image) if self.vpreview.is_some() => {
-                        // Los dos lienzos a la misma altura, cada uno con su ancho.
-                        let (vw, vh) = (self.config.vertical.width.max(1) as f32, self.config.vertical.height.max(1) as f32);
-                        let share = (cw / ch) / (cw / ch + vw / vh);
-                        let canvas = |image: Arc<RenderImage>, label: &'static str| {
-                            v_flex()
-                                .h_full()
-                                .gap_1()
-                                .items_center()
-                                .justify_center()
-                                .child(img(image).max_h_full().max_w_full().object_fit(ObjectFit::Contain).rounded(px(6.)))
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(label))
-                        };
-                        h_flex()
-                            .h_full()
-                            .w_full()
-                            .gap_3()
-                            .child(canvas(image.clone(), "Horizontal").w(relative(share)))
-                            .when_some(self.vpreview.clone(), |el, v| el.child(canvas(v, "Vertical").flex_1().min_w_0()))
-                            .into_any_element()
-                    }
-                    Some(image) => div()
-                        .h_full()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(img(image.clone()).max_h_full().max_w_full().object_fit(ObjectFit::Contain).rounded(px(6.)))
-                        .into_any_element(),
+                    Some(image) => self.render_stage(image.clone(), cx),
                     None => v_flex()
                         .w(px(480.))
                         .h(px(480. * ch / cw))

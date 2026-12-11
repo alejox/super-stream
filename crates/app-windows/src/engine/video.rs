@@ -817,6 +817,7 @@ impl Engine {
             hardware,
             error: self.error.clone(),
             unsupported,
+            native: self.live.iter().filter_map(|(id, (_, l))| l.texture().map(|t| (*id, t.size()))).collect(),
             ..Stats::default()
         };
         if let Some(sink) = guard.as_ref() {

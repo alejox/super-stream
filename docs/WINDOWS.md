@@ -88,9 +88,16 @@ al grabador del núcleo, exactamente igual que en Mac.
   Cada destino elige su lienzo con el botón de la pantalla o el móvil de su
   fila (TikTok e Instagram van al vertical por defecto) y cada fuente se
   muestra u oculta en vertical con el botón del móvil. El preview enseña los
-  dos lienzos juntos. Las fuentes se colocan encajando su sitio del horizontal
-  (moverlas a mano llega con la edición en el preview); la grabación es del
-  horizontal.
+  dos lienzos juntos. Al activarlo, las fuentes se colocan encajando su sitio
+  del horizontal y luego se mueven en cada lienzo por separado; la grabación
+  es del horizontal.
+- Edición en el preview, como en Mac: pulsar una fuente la selecciona y
+  arrastrarla la mueve; las esquinas la escalan en proporción (con Mayús,
+  libre) y los laterales la recortan (con Alt, también las esquinas). Imán con
+  guías a los bordes y al centro del lienzo y a las demás fuentes (Mayús lo
+  desactiva). Flechas para empujarla (con Mayús, de 10 en 10), Supr para
+  quitarla y Esc para soltarla. Botones para ajustarla al lienzo o centrarla.
+  Con el lienzo vertical se edita el lienzo que se pulsa.
 - Mezclador: micrófono y sonido del sistema con volumen, silencio y vúmetro.
 - Destinos RTMP/RTMPS (Twitch, YouTube, Kick, TikTok, Instagram, X o un servidor
   propio); emisión a varios a la vez con reconexión.
@@ -118,9 +125,8 @@ al grabador del núcleo, exactamente igual que en Mac.
 
 ## Qué falta (en orden previsto)
 
-1. **Edición en el preview** (mover, escalar, recortar con el ratón, en cada lienzo) y atajos de ratón.
-2. **Twitch Enhanced Broadcasting** (varias calidades por una conexión).
-3. Instalador (MSIX o Inno Setup) y firma.
+1. **Twitch Enhanced Broadcasting** (varias calidades por una conexión).
+2. Instalador (MSIX o Inno Setup) y firma.
 
 ## Compilar y probar
 
