@@ -6,7 +6,7 @@ use super::{Scene1, Scene2, Scene3, Scene4, Scene5, Scene6, Scene7, Scene8, Scen
 use super::bot::{BotEdited, BotEditor};
 use super::chat::{Chat, ChatNotice};
 use super::{format_bytes, format_clock, icon, palette};
-use crate::config::{BROWSER_FPS, BrowserSource, Config, Destination, Platform, Scene, SourceKind};
+use crate::config::{BROWSER_FPS, BrowserSource, Canvas, Config, Destination, Platform, Scene, SourceKind, VERTICAL_RESOLUTIONS};
 use crate::engine::{Command, Engine, SourceSupport, Stats};
 use crate::i18n::tr;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -57,6 +57,8 @@ pub struct Shell {
     engine: Engine,
     stats: Stats,
     preview: Option<Arc<RenderImage>>,
+    /// El lienzo vertical, junto al principal, si está activado.
+    vpreview: Option<Arc<RenderImage>>,
     preview_seq: u64,
     columns: Entity<ResizableState>,
     mic_volume: Entity<SliderState>,
@@ -74,7 +76,7 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(config: Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let engine = Engine::start(config.program_scene(), config.video.clone(), config.output.clone(), config.audio.clone());
+        let engine = Engine::start(config.program_scene(), config.video.clone(), config.vertical.clone(), config.output.clone(), config.audio.clone());
         let mic_volume = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01).default_value(config.audio.mic_volume));
         let system_volume = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01).default_value(config.audio.system_volume));
         let mut subscriptions = Vec::new();
@@ -126,6 +128,7 @@ impl Shell {
             engine,
             stats: Stats::default(),
             preview: None,
+            vpreview: None,
             preview_seq: 0,
             columns: cx.new(|_| ResizableState::default()),
             mic_volume,
@@ -150,14 +153,21 @@ impl Shell {
             let live = self.stats.streaming;
             self.chat.update(cx, |chat, _| chat.set_live(live));
         }
-        if let Some((seq, width, height, bgra)) = self.engine.preview_since(self.preview_seq) {
+        if let Some((seq, main, vertical)) = self.engine.preview_since(self.preview_seq) {
             self.preview_seq = seq;
             // `RenderImage` guarda BGRA: los bytes del lienzo van tal cual.
-            if let Some(buffer) = image::RgbaImage::from_raw(width, height, bgra) {
-                let image = Arc::new(RenderImage::new(smallvec![image::Frame::new(buffer)]));
-                if let Some(old) = self.preview.replace(image) {
-                    cx.drop_image(old, None);
-                }
+            let image = |frame: crate::engine::PreviewImage| {
+                image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
+                    .map(|buffer| Arc::new(RenderImage::new(smallvec![image::Frame::new(buffer)])))
+            };
+            if let Some(image) = image(main)
+                && let Some(old) = self.preview.replace(image)
+            {
+                cx.drop_image(old, None);
+            }
+            let vertical = vertical.and_then(image);
+            if let Some(old) = std::mem::replace(&mut self.vpreview, vertical) {
+                cx.drop_image(old, None);
             }
         }
         cx.notify();
@@ -396,6 +406,28 @@ impl Shell {
         self.scene_changed(cx);
     }
 
+    /// Muestra u oculta la fuente sólo en el lienzo vertical.
+    fn toggle_source_vertical(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(s) = self.config.active_scene_mut().sources.iter_mut().find(|s| s.id == id) {
+            let mut layout = s.layout(Canvas::Vertical);
+            layout.visible = !layout.visible;
+            s.set_layout(Canvas::Vertical, layout);
+        }
+        self.scene_changed(cx);
+    }
+
+    /// Pasa un destino al otro lienzo (no mientras se emite).
+    fn toggle_destination_canvas(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.stats.streaming {
+            return;
+        }
+        if let Some(d) = self.config.destinations.iter_mut().find(|d| d.id == id) {
+            d.canvas = if d.canvas == Canvas::Vertical { Canvas::Main } else { Canvas::Vertical };
+        }
+        self.save();
+        cx.notify();
+    }
+
     fn remove_source(&mut self, id: u64, cx: &mut Context<Self>) {
         self.config.active_scene_mut().sources.retain(|s| s.id != id);
         if self.selected_source == Some(id) {
@@ -498,7 +530,18 @@ impl Shell {
         if self.stats.streaming {
             self.engine.send(Command::StopStream);
         } else {
-            self.engine.send(Command::StartStream(self.config.destinations.clone()));
+            // Cada destino, con el lienzo que le toca (todos el principal sin el vertical).
+            let destinations = self
+                .config
+                .destinations
+                .iter()
+                .map(|d| {
+                    let mut d = d.clone();
+                    d.canvas = self.config.dest_canvas(&d);
+                    d
+                })
+                .collect();
+            self.engine.send(Command::StartStream(destinations));
             self.chat.read(cx).stream_started();
         }
         cx.notify();
@@ -547,10 +590,48 @@ impl Shell {
         let bitrate = field(self.config.output.video_bitrate_kbps.to_string(), "6000", cx);
         let audio_bitrate = field(self.config.output.audio_bitrate_kbps.to_string(), "160", cx);
         let record_dir = field(self.config.output.record_dir.clone(), tr("Carpeta de grabaciones", "Recordings folder"), cx);
+        let vbitrate = field(self.config.vertical.bitrate_kbps.to_string(), "6000", cx);
+        let vertical = cx.new(|_| (self.config.vertical.enabled, (self.config.vertical.width, self.config.vertical.height)));
         let shell = cx.entity().downgrade();
         let busy = self.stats.streaming || self.stats.recording;
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let inputs = (width.clone(), height.clone(), fps.clone(), bitrate.clone(), audio_bitrate.clone(), record_dir.clone());
+            let (vbitrate, vertical_state) = (vbitrate.clone(), vertical.clone());
+            let (vertical_enabled, vsize) = *vertical.read(cx);
+            let vertical_section = v_flex()
+                .gap_2()
+                .pt_2()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(Switch::new("vertical-on").checked(vertical_enabled).on_click({
+                            let vertical = vertical.clone();
+                            move |on: &bool, _, cx| {
+                                let on = *on;
+                                vertical.update(cx, |v, cx| {
+                                    v.0 = on;
+                                    cx.notify();
+                                })
+                            }
+                        }))
+                        .child(div().text_sm().child(tr("Lienzo vertical (TikTok, Instagram, Shorts)", "Vertical canvas (TikTok, Instagram, Shorts)"))),
+                )
+                .when(vertical_enabled, |el| {
+                    el.child(h_flex().gap_1().flex_wrap().children(VERTICAL_RESOLUTIONS.iter().enumerate().map(|(ix, (w, h, label))| {
+                        let (vertical, size) = (vertical.clone(), (*w, *h));
+                        Button::new(("vertical-size", ix)).outline().small().label(*label).selected(vsize == size).on_click(move |_, _, cx| {
+                            vertical.update(cx, |v, cx| {
+                                v.1 = size;
+                                cx.notify();
+                            })
+                        })
+                    })))
+                    .child(labelled(tr("Bitrate del vertical (kbps)", "Vertical bitrate (kbps)"), Input::new(&vbitrate)))
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(tr(
+                        "Se emite a la vez que el horizontal, con su propio codificador. Cada destino elige su lienzo con el botón de la pantalla o el móvil, y cada fuente se muestra u oculta en vertical con el del móvil. Las fuentes se colocan encajando su sitio del horizontal.",
+                        "It's streamed alongside the landscape one, with its own encoder. Each destination picks its canvas with the screen or phone button, and each source is shown or hidden in vertical with the phone button. Sources are placed by fitting their landscape position.",
+                    )))
+                });
             let shell = shell.clone();
             dialog
                 .title(tr("Ajustes", "Settings"))
@@ -572,10 +653,11 @@ impl Shell {
                                 .child(div().flex_1().child(labelled(tr("Bitrate de audio (kbps)", "Audio bitrate (kbps)"), Input::new(&audio_bitrate)))),
                         )
                         .child(labelled(tr("Carpeta de grabaciones", "Recordings folder"), Input::new(&record_dir)))
+                        .child(vertical_section)
                         .when(busy, |el| {
                             el.child(div().text_xs().text_color(palette::warn()).child(tr(
-                                "La resolución y los FPS se aplican al terminar la emisión o la grabación en marcha.",
-                                "Resolution and FPS apply once the current stream or recording ends.",
+                                "La resolución, los FPS y el lienzo vertical se aplican al terminar la emisión o la grabación en marcha.",
+                                "Resolution, FPS and the vertical canvas apply once the current stream or recording ends.",
                             )))
                         }),
                 )
@@ -596,6 +678,8 @@ impl Shell {
                         number(&inputs.4, 64, 320, cx),
                         inputs.5.read(cx).value().trim().to_string(),
                     );
+                    let vb = number(&vbitrate, 200, 100_000, cx);
+                    let (venabled, (vw, vh)) = *vertical_state.read(cx);
                     shell
                         .update(cx, |this, cx| {
                             if let Some(w) = w { this.config.video.width = w - w % 2 }
@@ -604,7 +688,12 @@ impl Shell {
                             if let Some(b) = b { this.config.output.video_bitrate_kbps = b }
                             if let Some(a) = a { this.config.output.audio_bitrate_kbps = a }
                             if !dir.is_empty() { this.config.output.record_dir = dir }
-                            this.engine.send(Command::Video(this.config.video.clone(), this.config.output.clone()));
+                            this.config.vertical.enabled = venabled;
+                            (this.config.vertical.width, this.config.vertical.height) = (vw, vh);
+                            if let Some(vb) = vb { this.config.vertical.bitrate_kbps = vb }
+                            // Cada fuente recibe su sitio en vertical la primera vez.
+                            this.config.ensure_vertical_layouts();
+                            this.engine.send(Command::Video(this.config.video.clone(), this.config.output.clone(), this.config.vertical.clone()));
                             this.engine.send(Command::Audio(this.config.audio.clone(), this.config.output.clone()));
                             // Las fuentes se colocan respecto al lienzo: que la escena vuelva a cargarse.
                             this.scene_changed(cx);
@@ -731,6 +820,7 @@ impl Shell {
             },
         );
         let selected = self.selected_source;
+        let vertical_on = self.config.vertical.enabled;
         let unsupported = &self.stats.unsupported;
         let count = self.config.active_scene().sources.len();
         let rows: Vec<AnyElement> = self
@@ -768,8 +858,20 @@ impl Shell {
                             .ghost()
                             .xsmall()
                             .icon(if source.visible { IconName::Eye } else { IconName::EyeOff })
+                            .when(vertical_on, |b| b.tooltip(tr("Visible en horizontal", "Visible in landscape")))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_source_visible(id, cx))),
                     )
+                    .when(vertical_on, |el| {
+                        let shown = source.layout(Canvas::Vertical).visible;
+                        el.child(
+                            Button::new(("source-vertical", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(icon("smartphone").when(!shown, |i| i.text_color(theme.muted_foreground.opacity(0.5))))
+                                .tooltip(if shown { tr("Visible en vertical", "Visible in vertical") } else { tr("Oculta en vertical", "Hidden in vertical") })
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle_source_vertical(id, cx))),
+                        )
+                    })
                     .child(
                         v_flex()
                             .flex_1()
@@ -914,8 +1016,11 @@ impl Shell {
     fn render_destinations(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let live = &self.stats.destinations;
+        let vertical_on = self.config.vertical.enabled;
+        let streaming = self.stats.streaming;
         let rows = self.config.destinations.iter().enumerate().map(|(ix, dest)| {
             let id = dest.id;
+            let vertical = vertical_on && dest.canvas == Canvas::Vertical;
             let info = live.iter().find(|d| d.id == id);
             let (dot, status) = match info.map(|d| &d.state) {
                 Some(DestState::Live) => (palette::ok(), trf!("En directo · {} kbps", "Live · {} kbps", info.map_or(0, |d| d.kbps))),
@@ -949,6 +1054,21 @@ impl Shell {
                         .child(div().text_sm().truncate().child(dest.name.clone()))
                         .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(status)),
                 )
+                .when(vertical_on, |el| {
+                    el.child(
+                        Button::new(("dest-canvas", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(icon(if vertical { "smartphone" } else { "monitor" }))
+                            .disabled(streaming)
+                            .tooltip(if vertical {
+                                tr("Recibe el lienzo vertical (pulsa para el horizontal)", "Gets the vertical canvas (click for landscape)")
+                            } else {
+                                tr("Recibe el lienzo horizontal (pulsa para el vertical)", "Gets the landscape canvas (click for vertical)")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_destination_canvas(id, cx))),
+                    )
+                })
                 .child(
                     Button::new(("dest-edit", ix))
                         .ghost()
@@ -1106,6 +1226,27 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .child(match &self.preview {
+                    Some(image) if self.vpreview.is_some() => {
+                        // Los dos lienzos a la misma altura, cada uno con su ancho.
+                        let (vw, vh) = (self.config.vertical.width.max(1) as f32, self.config.vertical.height.max(1) as f32);
+                        let share = (cw / ch) / (cw / ch + vw / vh);
+                        let canvas = |image: Arc<RenderImage>, label: &'static str| {
+                            v_flex()
+                                .h_full()
+                                .gap_1()
+                                .items_center()
+                                .justify_center()
+                                .child(img(image).max_h_full().max_w_full().object_fit(ObjectFit::Contain).rounded(px(6.)))
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(label))
+                        };
+                        h_flex()
+                            .h_full()
+                            .w_full()
+                            .gap_3()
+                            .child(canvas(image.clone(), "Horizontal").w(relative(share)))
+                            .when_some(self.vpreview.clone(), |el, v| el.child(canvas(v, "Vertical").flex_1().min_w_0()))
+                            .into_any_element()
+                    }
                     Some(image) => div()
                         .h_full()
                         .w_full()

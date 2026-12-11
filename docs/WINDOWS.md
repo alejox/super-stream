@@ -83,6 +83,14 @@ al grabador del núcleo, exactamente igual que en Mac.
   solo codificador, salen en todos los destinos, no sólo en Twitch.
 - Los textos se dibujan con DirectWrite (Segoe UI, Cascadia Mono, Georgia),
   fuera del hilo del compositor.
+- Lienzo vertical (Ajustes): 720×1280, 1080×1920 o 1080×1350, con su bitrate.
+  Se compone y codifica aparte, a la vez que el horizontal y con el mismo audio.
+  Cada destino elige su lienzo con el botón de la pantalla o el móvil de su
+  fila (TikTok e Instagram van al vertical por defecto) y cada fuente se
+  muestra u oculta en vertical con el botón del móvil. El preview enseña los
+  dos lienzos juntos. Las fuentes se colocan encajando su sitio del horizontal
+  (moverlas a mano llega con la edición en el preview); la grabación es del
+  horizontal.
 - Mezclador: micrófono y sonido del sistema con volumen, silencio y vúmetro.
 - Destinos RTMP/RTMPS (Twitch, YouTube, Kick, TikTok, Instagram, X o un servidor
   propio); emisión a varios a la vez con reconexión.
@@ -110,8 +118,8 @@ al grabador del núcleo, exactamente igual que en Mac.
 
 ## Qué falta (en orden previsto)
 
-1. **Lienzo vertical** simultáneo y Twitch Enhanced Broadcasting (varias calidades).
-2. **Edición en el preview** (mover, escalar, recortar con el ratón) y atajos de ratón.
+1. **Edición en el preview** (mover, escalar, recortar con el ratón, en cada lienzo) y atajos de ratón.
+2. **Twitch Enhanced Broadcasting** (varias calidades por una conexión).
 3. Instalador (MSIX o Inno Setup) y firma.
 
 ## Compilar y probar

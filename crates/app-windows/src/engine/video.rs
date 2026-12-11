@@ -1,10 +1,11 @@
 //! Hilo de vídeo: mantiene vivas las fuentes de la escena (capturas, cámaras,
-//! imágenes, vídeos), compone el lienzo a la cadencia del proyecto, lo convierte a
-//! NV12 y lo codifica en H.264 cuando hay emisión o grabación, y deja un frame
-//! BGRA para el preview.
+//! imágenes, vídeos), compone el lienzo a la cadencia del proyecto (y el
+//! vertical, si está activado, con las mismas fuentes en sus posiciones), los
+//! convierte a NV12 y los codifica en H.264 cuando hay emisión o grabación, y
+//! deja un frame BGRA de cada uno para el preview.
 
-use super::{Command, DestInfo, Preview, Shared, Sink, Stats};
-use crate::config::{Destination, OutputSettings, Scene, Source, SourceKind, VideoSettings};
+use super::{Command, DestInfo, Preview, PreviewImage, Shared, Sink, Stats, VerticalSink};
+use crate::config::{Canvas, Destination, OutputSettings, Scene, Source, SourceKind, VerticalSettings, VideoSettings};
 use crate::i18n::tr;
 use anyhow::{Context, Result};
 use crossbeam_channel::Receiver;
@@ -116,8 +117,10 @@ enum Live {
     Camera { _camera: CameraCapture, latest: Arc<Latest> },
     Browser { _browser: super::browser::BrowserCapture, latest: Arc<Latest> },
     Video { player: super::media::VideoPlayer, latest: Arc<Latest> },
-    /// Texto, cuenta atrás, chat y alertas: tarjetas que pinta la CPU.
-    Card(Box<super::cards::CardSource>),
+    /// Texto, cuenta atrás, chat y alertas: tarjetas que pinta la CPU. Cada
+    /// lienzo lleva las suyas (tamaños y animaciones propios); la del vertical
+    /// se crea al pintarlo por primera vez.
+    Card(Box<super::cards::CardSource>, Option<Box<super::cards::CardSource>>),
     Still(Texture),
     Unsupported(SourceSupport),
 }
@@ -129,7 +132,7 @@ impl Live {
                 latest.texture()
             }
             Live::Still(t) => Some(t.clone()),
-            Live::Card(_) | Live::Unsupported(_) => None,
+            Live::Card(..) | Live::Unsupported(_) => None,
         }
     }
 
@@ -159,14 +162,22 @@ struct Engine {
     device: Device,
     compositor: Compositor,
     canvas: Texture,
+    /// El lienzo vertical, mientras está activado.
+    vcanvas: Option<Texture>,
     video: VideoSettings,
+    vertical: VerticalSettings,
     output: OutputSettings,
     scene: Scene,
+    /// La misma escena con las posiciones del lienzo vertical.
+    vscene: Scene,
     live: HashMap<u64, (SourceKind, Live)>,
     /// El audio de los vídeos abiertos, para la mezcla.
     media: super::audio::MediaInputs,
     overlay: super::cards::Overlay,
     encoding: Option<Encoding>,
+    vencoding: Option<Encoding>,
+    /// Bitrate del lienzo vertical en la emisión en marcha.
+    vertical_kbps: u32,
     frames: u32,
     frames_at: Instant,
     fps: f32,
@@ -174,7 +185,15 @@ struct Engine {
     error: Option<String>,
 }
 
-pub fn run(rx: Receiver<Command>, shared: Arc<Shared>, media: super::audio::MediaInputs, scene: Scene, video: VideoSettings, output: OutputSettings) {
+pub fn run(
+    rx: Receiver<Command>,
+    shared: Arc<Shared>,
+    media: super::audio::MediaInputs,
+    scene: Scene,
+    video: VideoSettings,
+    vertical: VerticalSettings,
+    output: OutputSettings,
+) {
     let _com = platform::com::ComThread::multithreaded();
     let _mf = match platform::com::MediaFoundation::start() {
         Ok(mf) => Some(mf),
@@ -212,6 +231,7 @@ pub fn run(rx: Receiver<Command>, shared: Arc<Shared>, media: super::audio::Medi
             return;
         }
     };
+    let vcanvas = vertical_canvas(&device, &vertical);
     {
         let mut stats = shared.stats.lock();
         stats.adapter = device.adapter_name().to_string();
@@ -224,13 +244,18 @@ pub fn run(rx: Receiver<Command>, shared: Arc<Shared>, media: super::audio::Medi
         device,
         compositor,
         canvas,
+        vcanvas,
         video,
+        vertical,
         output,
+        vscene: scene.for_canvas(Canvas::Vertical),
         scene,
         live: HashMap::new(),
         media,
         overlay: super::cards::Overlay::default(),
         encoding: None,
+        vencoding: None,
+        vertical_kbps: 0,
         frames: 0,
         frames_at: now,
         fps: 0.0,
@@ -270,10 +295,19 @@ impl Engine {
     fn handle(&mut self, command: Command) -> bool {
         match command {
             Command::Scene(scene) => {
+                self.vscene = scene.for_canvas(Canvas::Vertical);
                 self.scene = scene;
                 self.rebuild_sources();
             }
-            Command::Video(video, output) => {
+            Command::Video(video, output, vertical) => {
+                // El lienzo vertical no cambia mientras se codifica.
+                if self.vencoding.is_none() {
+                    let wanted = vertical.enabled.then_some((vertical.width, vertical.height));
+                    if wanted != self.vcanvas.as_ref().map(|t| t.size()) {
+                        self.vcanvas = vertical_canvas(&self.device, &vertical);
+                    }
+                    self.vertical = vertical;
+                }
                 let resize = (video.width, video.height) != (self.video.width, self.video.height);
                 if resize && self.encoding.is_none() {
                     match self.device.render_target(video.width, video.height) {
@@ -288,6 +322,8 @@ impl Engine {
                 }
                 self.video = video;
                 self.output = output;
+                // Los vídeos que sólo se ven en vertical se abren o se cierran con él.
+                self.rebuild_sources();
             }
             Command::Audio(..) => {}
             Command::StartStream(destinations) => self.start_stream(&destinations),
@@ -331,6 +367,7 @@ impl Engine {
                 stream_started: None,
                 record_started: None,
                 keyframe: Arc::new(AtomicBool::new(false)),
+                vertical: None,
             }
         })
     }
@@ -346,7 +383,10 @@ impl Engine {
             self.error = Some(tr("Activa al menos un destino", "Enable at least one destination").to_string());
             return;
         }
-        let options = BroadcastOptions {
+        let vertical_on = self.vcanvas.is_some();
+        let (vertical, main): (Vec<Destination>, Vec<Destination>) =
+            enabled.into_iter().partition(|d| vertical_on && d.canvas == Canvas::Vertical);
+        let options = || BroadcastOptions {
             hevc: false,
             auto_reconnect: self.output.auto_reconnect,
             // Como en macOS: los destinos normales reintentan mientras dure la emisión.
@@ -356,15 +396,36 @@ impl Engine {
         let shared = self.shared.clone();
         let mut guard = shared.sink.lock();
         let sink = self.ensure_sink(&mut guard);
-        if sink.broadcaster.is_some() {
+        if sink.broadcaster.is_some() || sink.vertical.is_some() {
             return;
         }
-        let requester = Self::requester(&sink.keyframe);
-        sink.broadcaster = Some(Broadcaster::start(sink.workers.clone(), &enabled, options, sink.headers.clone(), requester));
+        if !main.is_empty() {
+            let requester = Self::requester(&sink.keyframe);
+            sink.broadcaster = Some(Broadcaster::start(sink.workers.clone(), &main, options(), sink.headers.clone(), requester));
+            sink.keyframe.store(true, Ordering::Release);
+        }
+        if !vertical.is_empty() {
+            // Su bitrate, sin pasar del máximo de ninguno de sus destinos.
+            let kbps = vertical.iter().map(|d| d.platform.max_bitrate_kbps()).fold(self.vertical.bitrate_kbps, u32::min);
+            let info = StreamInfo {
+                width: self.vertical.width,
+                height: self.vertical.height,
+                fps: self.video.fps,
+                video_kbps: kbps,
+                audio_kbps: self.output.audio_bitrate_kbps,
+                hevc: false,
+            };
+            let mut headers = superstream_core::output::Headers::default();
+            headers.update(&flv::metadata_packet(&info));
+            headers.update(&flv::audio_sequence_header());
+            let keyframe = Arc::new(AtomicBool::new(true));
+            let broadcaster = Broadcaster::start(sink.workers.clone(), &vertical, options(), headers.clone(), Self::requester(&keyframe));
+            sink.vertical = Some(VerticalSink { broadcaster, headers, keyframe });
+            self.vertical_kbps = kbps;
+        }
         sink.stream_started = Some(Instant::now());
-        sink.keyframe.store(true, Ordering::Release);
         self.error = None;
-        log::info!("Emisión a {} destino(s)", enabled.len());
+        log::info!("Emisión a {} destino(s) en horizontal y {} en vertical", main.len(), vertical.len());
     }
 
     fn stop_stream(&mut self) {
@@ -374,11 +435,15 @@ impl Engine {
             if let Some(b) = sink.broadcaster.take() {
                 b.stop();
             }
+            if let Some(v) = sink.vertical.take() {
+                v.broadcaster.stop();
+            }
             sink.stream_started = None;
             if !sink.active() {
                 let workers = guard.take().map(|s| s.workers);
                 drop(guard);
                 self.encoding = None;
+                self.vencoding = None;
                 if let Some(workers) = workers {
                     platform::process::spawn_detached("superstream-close", move || workers.wait());
                 }
@@ -422,6 +487,7 @@ impl Engine {
                 let workers = guard.take().map(|s| s.workers);
                 drop(guard);
                 self.encoding = None;
+                self.vencoding = None;
                 if let Some(workers) = workers {
                     platform::process::spawn_detached("superstream-close", move || workers.wait());
                 }
@@ -437,8 +503,12 @@ impl Engine {
 
     /// Crea las fuentes nuevas de la escena y suelta las que ya no están.
     fn rebuild_sources(&mut self) {
-        // Un vídeo oculto no se reproduce (ni suena): al mostrarlo empieza de nuevo.
-        let opens = |s: &&Source| s.visible || !matches!(s.kind, SourceKind::Video { .. });
+        // Un vídeo oculto (en los dos lienzos) no se reproduce ni suena: al
+        // mostrarlo empieza de nuevo.
+        let vertical_on = self.vcanvas.is_some();
+        let opens = |s: &&Source| {
+            s.visible || !matches!(s.kind, SourceKind::Video { .. }) || (vertical_on && s.layout(Canvas::Vertical).visible)
+        };
         let wanted: HashMap<u64, SourceKind> = self.scene.sources.iter().filter(opens).map(|s| (s.id, s.kind.clone())).collect();
         self.live.retain(|id, (kind, live)| {
             let Some(new) = wanted.get(id) else { return false };
@@ -452,7 +522,7 @@ impl Engine {
             }
             // El texto, la cuenta atrás y el chat se ponen al día solos: así no
             // parpadean al editarlos ni al arrancar la cuenta.
-            if matches!(live, Live::Card(_)) && super::cards::CardSource::keeps(kind, new) {
+            if matches!(live, Live::Card(..)) && super::cards::CardSource::keeps(kind, new) {
                 *kind = new.clone();
                 return true;
             }
@@ -515,7 +585,7 @@ impl Engine {
                 let bgra = [(*rgb & 0xFF) as u8, (*rgb >> 8 & 0xFF) as u8, (*rgb >> 16 & 0xFF) as u8, 255];
                 self.device.texture_from_bgra(1, 1, &bgra, 4).map(Live::Still)
             }
-            kind => Ok(super::cards::CardSource::new(kind).map_or(Live::Unsupported(SourceSupport::NotYet), |card| Live::Card(Box::new(card)))),
+            kind => Ok(super::cards::CardSource::new(kind).map_or(Live::Unsupported(SourceSupport::NotYet), |card| Live::Card(Box::new(card), None))),
         };
         result.unwrap_or_else(|e| {
             log::warn!("Fuente «{}»: {e:#}", source.name);
@@ -537,7 +607,7 @@ impl Engine {
             self.rebuild_sources();
         }
         let live = self.shared.sink.lock().as_ref().is_some_and(|s| s.active());
-        let card_frame = super::cards::Frame {
+        let mut card_frame = super::cards::Frame {
             device: &self.device,
             overlay: &self.overlay,
             now: Instant::now(),
@@ -545,21 +615,14 @@ impl Engine {
             canvas: (self.video.width as f32, self.video.height as f32),
             live,
         };
-        let mut layers: Vec<DrawLayer> = Vec::with_capacity(self.scene.sources.len());
-        for source in self.scene.sources.iter().filter(|s| s.visible) {
-            let Some((_, live)) = self.live.get_mut(&source.id) else { continue };
-            if let Live::Card(card) = live {
-                layers.extend(card.layers(source, &card_frame));
-            } else if let Some(texture) = live.texture() {
-                let layer = layer_for(source, &texture);
-                layers.push((texture, layer));
-            }
+        let layers = collect_layers(&self.scene.sources, &mut self.live, &card_frame, false);
+        compose(&self.compositor, &self.canvas, &layers);
+        if let Some(vcanvas) = &self.vcanvas {
+            let (w, h) = vcanvas.size();
+            card_frame.canvas = (w as f32, h as f32);
+            let layers = collect_layers(&self.vscene.sources, &mut self.live, &card_frame, true);
+            compose(&self.compositor, vcanvas, &layers);
         }
-        let refs: Vec<(&Texture, Layer)> = layers.iter().map(|(t, l)| (t, *l)).collect();
-        if let Err(e) = self.compositor.compose(&self.canvas, [0.0, 0.0, 0.0, 1.0], &refs) {
-            log::warn!("Compositor: {e:#}");
-        }
-        drop(refs);
         self.encode();
         self.frames += 1;
         if tick % 3 == 0 {
@@ -575,40 +638,80 @@ impl Engine {
 
     fn encode(&mut self) {
         let shared = self.shared.clone();
-        let (started, keyframe) = {
+        let state = {
             let guard = shared.sink.lock();
-            match guard.as_ref().filter(|s| s.active()) {
-                Some(s) => (s.started, s.keyframe.swap(false, Ordering::AcqRel)),
-                None => {
-                    self.encoding = None;
-                    return;
-                }
-            }
+            guard.as_ref().filter(|s| s.active()).map(|s| {
+                let vertical = s.vertical.as_ref().map(|v| v.keyframe.swap(false, Ordering::AcqRel));
+                let main = s.main_active().then(|| s.keyframe.swap(false, Ordering::AcqRel));
+                (s.started, main, vertical)
+            })
         };
-        if self.encoding.as_ref().is_some_and(|e| e.started != started) {
+        let Some((started, main, vertical)) = state else {
             self.encoding = None;
+            self.vencoding = None;
+            return;
+        };
+        match main {
+            Some(keyframe) => self.encode_canvas(Canvas::Main, started, keyframe),
+            None => self.encoding = None,
         }
-        if self.encoding.is_none() {
-            match self.open_encoder(started) {
-                Ok(enc) => {
-                    log::info!("Codificador: {} ({})", enc.encoder.name(), if enc.encoder.is_hardware() { "hardware" } else { "software" });
-                    self.encoding = Some(enc);
+        match vertical.filter(|_| self.vcanvas.is_some()) {
+            Some(keyframe) => self.encode_canvas(Canvas::Vertical, started, keyframe),
+            None => self.vencoding = None,
+        }
+    }
+
+    /// Codifica el lienzo `canvas` y entrega el resultado a sus destinos.
+    fn encode_canvas(&mut self, canvas: Canvas, started: Instant, keyframe: bool) {
+        let vertical = canvas == Canvas::Vertical;
+        let mut enc = if vertical { self.vencoding.take() } else { self.encoding.take() };
+        if enc.as_ref().is_some_and(|e| e.started != started) {
+            enc = None;
+        }
+        let target = if vertical { self.vcanvas.clone() } else { Some(self.canvas.clone()) };
+        let Some(target) = target else { return };
+        if enc.is_none() {
+            let kbps = if vertical { self.vertical_kbps } else { self.output.video_bitrate_kbps };
+            match self.open_encoder(started, target.size(), kbps) {
+                Ok(opened) => {
+                    log::info!(
+                        "Codificador {}: {} ({})",
+                        canvas.label(),
+                        opened.encoder.name(),
+                        if opened.encoder.is_hardware() { "hardware" } else { "software" }
+                    );
+                    enc = Some(opened);
                 }
                 Err(e) => {
-                    log::error!("H.264: {e:#}");
+                    log::error!("H.264 ({}): {e:#}", canvas.label());
                     self.error = Some(format!("{e:#}"));
-                    // Sin codificador no hay emisión posible: se cierra la sesión.
-                    self.stop_stream();
-                    self.stop_record();
+                    // Sin codificador ese lienzo no puede emitir: se cierra lo suyo.
+                    if vertical {
+                        if let Some(v) = self.shared.sink.lock().as_mut().and_then(|s| s.vertical.take()) {
+                            v.broadcaster.stop();
+                        }
+                    } else {
+                        self.stop_stream();
+                        self.stop_record();
+                    }
                     return;
                 }
             }
         }
-        let Some(enc) = self.encoding.as_mut() else { return };
+        let Some(mut enc) = enc else { return };
+        self.encode_with(&mut enc, &target, vertical, keyframe);
+        if vertical {
+            self.vencoding = Some(enc);
+        } else {
+            self.encoding = Some(enc);
+        }
+    }
+
+    fn encode_with(&self, enc: &mut Encoding, canvas: &Texture, vertical: bool, keyframe: bool) {
         if keyframe {
             enc.encoder.request_keyframe();
         }
-        if let Err(e) = enc.converter.convert(&self.canvas, &enc.nv12) {
+        if let Err(e) = enc.converter.convert(canvas, &enc.nv12) {
             log::warn!("NV12: {e:#}");
             return;
         }
@@ -623,14 +726,15 @@ impl Engine {
         if frames.is_empty() {
             return;
         }
-        let mut guard = shared.sink.lock();
+        let mut guard = self.shared.sink.lock();
         let Some(sink) = guard.as_mut() else { return };
+        let push = |sink: &mut Sink, pkt: &flv::MediaPacket| if vertical { sink.push_vertical(pkt) } else { sink.push(pkt) };
         for frame in frames {
             let mut unit = h264::parse_access_unit(&frame.data);
             if let (Some(sps), Some(pps)) = (&unit.sps, &unit.pps) {
                 let avcc = h264::decoder_configuration(sps, pps);
                 if enc.avcc.as_ref() != Some(&avcc) {
-                    sink.push(&flv::video_sequence_header_track(&avcc, false, 0));
+                    push(sink, &flv::video_sequence_header_track(&avcc, false, 0));
                     enc.avcc = Some(avcc);
                 }
             }
@@ -646,17 +750,17 @@ impl Engine {
                 h264::write_avcc(&unit, dst);
                 true
             }) {
-                sink.push(&pkt);
+                push(sink, &pkt);
             }
         }
     }
 
-    fn open_encoder(&self, started: Instant) -> Result<Encoding> {
+    fn open_encoder(&self, started: Instant, (width, height): (u32, u32), bitrate_kbps: u32) -> Result<Encoding> {
         let config = H264Config {
-            width: self.video.width,
-            height: self.video.height,
+            width,
+            height,
             fps: self.video.fps,
-            bitrate_kbps: self.output.video_bitrate_kbps,
+            bitrate_kbps,
             keyframe_secs: self.output.keyframe_interval_sec.max(1),
             hardware_only: false,
         };
@@ -667,28 +771,37 @@ impl Engine {
     }
 
     fn publish_preview(&mut self) {
-        match self.device.read_bgra(&self.canvas) {
+        let read = |texture: &Texture| match self.device.read_bgra(texture) {
             Ok(bgra) => {
-                self.preview_seq += 1;
-                let (width, height) = self.canvas.size();
-                *self.shared.preview.lock() = Preview { seq: self.preview_seq, width, height, bgra };
-                self.shared.preview_seq.store(self.preview_seq, Ordering::Release);
+                let (width, height) = texture.size();
+                Some(PreviewImage { width, height, bgra })
             }
-            Err(e) => log::warn!("Preview: {e:#}"),
-        }
+            Err(e) => {
+                log::warn!("Preview: {e:#}");
+                None
+            }
+        };
+        let Some(main) = read(&self.canvas) else { return };
+        let vertical = self.vcanvas.as_ref().and_then(read);
+        self.preview_seq += 1;
+        *self.shared.preview.lock() = Preview { seq: self.preview_seq, main, vertical };
+        self.shared.preview_seq.store(self.preview_seq, Ordering::Release);
     }
 
     fn publish_stats(&mut self) {
         let mut kbps = 0;
         let mut encoder = String::new();
         let mut hardware = false;
-        if let Some(enc) = &mut self.encoding {
+        // Los kbps suman los dos lienzos; el codificador es el del primero que haya.
+        for enc in [&mut self.encoding, &mut self.vencoding].into_iter().flatten() {
             let secs = enc.bytes_at.elapsed().as_secs_f64().max(0.001);
-            kbps = (enc.bytes as f64 * 8.0 / 1000.0 / secs) as u32;
+            kbps += (enc.bytes as f64 * 8.0 / 1000.0 / secs) as u32;
             enc.bytes = 0;
             enc.bytes_at = Instant::now();
-            encoder = enc.encoder.name().to_string();
-            hardware = enc.encoder.is_hardware();
+            if encoder.is_empty() {
+                encoder = enc.encoder.name().to_string();
+                hardware = enc.encoder.is_hardware();
+            }
         }
         let unsupported: Vec<(u64, SourceSupport)> =
             self.live.iter().filter_map(|(id, (_, l))| match l {
@@ -707,21 +820,17 @@ impl Engine {
             ..Stats::default()
         };
         if let Some(sink) = guard.as_ref() {
-            stats.streaming = sink.broadcaster.is_some();
+            stats.streaming = sink.broadcaster.is_some() || sink.vertical.is_some();
             stats.recording = sink.recorder.is_some();
             stats.stream_secs = sink.stream_started.map_or(0, |t| t.elapsed().as_secs());
             stats.record_secs = sink.record_started.map_or(0, |t| t.elapsed().as_secs());
-            if let Some(b) = &sink.broadcaster {
-                stats.destinations = b
-                    .statuses()
-                    .iter()
-                    .map(|s| DestInfo {
+            for b in sink.broadcaster.iter().chain(sink.vertical.as_ref().map(|v| &v.broadcaster)) {
+                stats.destinations.extend(b.statuses().iter().map(|s| DestInfo {
                         id: s.id,
                         state: s.state(),
                         kbps: s.kbps.load(Ordering::Relaxed),
-                        dropped: s.dropped_frames.load(Ordering::Relaxed),
-                    })
-                    .collect();
+                    dropped: s.dropped_frames.load(Ordering::Relaxed),
+                }));
             }
             if let Some(r) = &sink.recorder {
                 stats.record_path = Some(r.path.display().to_string());
@@ -737,6 +846,54 @@ impl Engine {
         stats.adapter = std::mem::take(&mut shared.adapter);
         stats.capture_supported = shared.capture_supported;
         *shared = stats;
+    }
+}
+
+/// El lienzo vertical, si está activado.
+fn vertical_canvas(device: &Device, vertical: &VerticalSettings) -> Option<Texture> {
+    if !vertical.enabled {
+        return None;
+    }
+    device
+        .render_target(vertical.width, vertical.height)
+        .map_err(|e| log::error!("Lienzo vertical: {e:#}"))
+        .ok()
+}
+
+/// Las capas de las fuentes visibles de un lienzo, de abajo arriba.
+fn collect_layers(
+    sources: &[Source],
+    live: &mut HashMap<u64, (SourceKind, Live)>,
+    frame: &super::cards::Frame<'_>,
+    vertical: bool,
+) -> Vec<DrawLayer> {
+    let mut layers: Vec<DrawLayer> = Vec::with_capacity(sources.len());
+    for source in sources.iter().filter(|s| s.visible) {
+        let Some((kind, live)) = live.get_mut(&source.id) else { continue };
+        if let Live::Card(main, other) = live {
+            let card = if vertical {
+                if other.is_none() {
+                    *other = super::cards::CardSource::new(kind).map(Box::new);
+                }
+                other.as_deref_mut()
+            } else {
+                Some(&mut **main)
+            };
+            if let Some(card) = card {
+                layers.extend(card.layers(source, frame));
+            }
+        } else if let Some(texture) = live.texture() {
+            let layer = layer_for(source, &texture);
+            layers.push((texture, layer));
+        }
+    }
+    layers
+}
+
+fn compose(compositor: &Compositor, canvas: &Texture, layers: &[DrawLayer]) {
+    let refs: Vec<(&Texture, Layer)> = layers.iter().map(|(t, l)| (t, *l)).collect();
+    if let Err(e) = compositor.compose(canvas, [0.0, 0.0, 0.0, 1.0], &refs) {
+        log::warn!("Compositor: {e:#}");
     }
 }
 

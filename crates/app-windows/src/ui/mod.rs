@@ -26,7 +26,7 @@ macro_rules! embedded_icons {
 const ICONS: &[(&str, &[u8])] =
     embedded_icons![
         "monitor", "window", "camera", "image", "film", "radio", "record", "layers", "volume", "volume-off", "mic-off", "sparkles", "pencil", "send",
-        "monitor-up", "type", "timer", "messages-square", "message-square", "gift", "play", "pause", "rotate-ccw", "users"
+        "monitor-up", "type", "timer", "messages-square", "message-square", "gift", "play", "pause", "rotate-ccw", "users", "smartphone"
     ];
 
 const PLATFORM_LOGOS: &[(&str, &[u8])] = &[

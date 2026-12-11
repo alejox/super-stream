@@ -308,7 +308,7 @@ fn encode(shared: &Shared, session: &mut Option<Session>, bitrate_kbps: u32, blo
         Ok(frames) => {
             for frame in frames {
                 let ts_ms = s.base_ms.saturating_add((frame.pts_100ns / 10_000) as u32);
-                sink.push(&flv::audio_frame_track(&frame.data, ts_ms, 0));
+                sink.push_audio(&flv::audio_frame_track(&frame.data, ts_ms, 0));
             }
         }
         Err(e) => log::warn!("AAC: {e:#}"),

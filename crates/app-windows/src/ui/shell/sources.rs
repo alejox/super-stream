@@ -423,6 +423,9 @@ impl Shell {
                     (source.x, source.y) = ((cx_ - w / 2.0).round(), (cy - h / 2.0).round());
                 }
             }
+            if let (Some((w, h)), Some(layout)) = (size, source.vertical.as_mut()) {
+                fit_center(layout, w, h);
+            }
             if let SourceKind::Countdown(c) = &mut source.kind {
                 // Una cuenta nueva se ve ya en marcha si así está configurada.
                 c.on_shown(now_ms());
@@ -451,6 +454,9 @@ impl Shell {
                 let (cx_, cy) = (source.x + source.w / 2.0, source.y + source.h / 2.0);
                 (source.w, source.h) = (w, h);
                 (source.x, source.y) = ((cx_ - w / 2.0).round(), (cy - h / 2.0).round());
+                if let Some(layout) = source.vertical.as_mut() {
+                    fit_center(layout, w, h);
+                }
             }
         }
         self.scene_changed(cx);
@@ -502,6 +508,13 @@ impl Shell {
             })
             .collect()
     }
+}
+
+/// Da a una disposición el tamaño medido sin mover su centro.
+fn fit_center(layout: &mut crate::config::Layout, w: f32, h: f32) {
+    let (cx, cy) = (layout.x + layout.w / 2.0, layout.y + layout.h / 2.0);
+    (layout.w, layout.h) = (w, h);
+    (layout.x, layout.y) = ((cx - w / 2.0).round(), (cy - h / 2.0).round());
 }
 
 /// Qué cuentas atrás se ven ahora en el programa (id → visible).

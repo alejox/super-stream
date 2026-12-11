@@ -10,7 +10,7 @@ mod cards;
 mod media;
 mod video;
 
-use crate::config::{AudioSettings, ChatHighlight, ChatMessage, Destination, OutputSettings, Scene, TwitchAlert, VideoSettings};
+use crate::config::{AudioSettings, ChatHighlight, ChatMessage, Destination, OutputSettings, Scene, TwitchAlert, VerticalSettings, VideoSettings};
 use crossbeam_channel::{Sender, unbounded};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -25,8 +25,9 @@ pub use video::SourceSupport;
 /// Órdenes del hilo de la interfaz al motor.
 pub enum Command {
     Scene(Scene),
-    Video(VideoSettings, OutputSettings),
+    Video(VideoSettings, OutputSettings, VerticalSettings),
     Audio(AudioSettings, OutputSettings),
+    /// Los destinos con su lienzo ya resuelto (`Config::dest_canvas`).
     StartStream(Vec<Destination>),
     StopStream,
     StartRecord(String),
@@ -75,13 +76,28 @@ pub struct Stats {
     pub unsupported: Vec<(u64, SourceSupport)>,
 }
 
-/// Último frame del lienzo para el preview (BGRA, sin stride).
-#[derive(Default)]
-pub struct Preview {
-    pub seq: u64,
+/// Una imagen del preview (BGRA, sin stride).
+#[derive(Clone, Default)]
+pub struct PreviewImage {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+}
+
+/// Último frame de cada lienzo para el preview.
+#[derive(Default)]
+pub struct Preview {
+    pub seq: u64,
+    pub main: PreviewImage,
+    /// El lienzo vertical, si está activado.
+    pub vertical: Option<PreviewImage>,
+}
+
+/// La emisión del lienzo vertical: su propio vídeo y el mismo audio.
+pub struct VerticalSink {
+    pub broadcaster: Broadcaster,
+    pub headers: Headers,
+    pub keyframe: Arc<AtomicBool>,
 }
 
 /// La emisión y la grabación en marcha: comparten codificador y cabeceras.
@@ -96,11 +112,31 @@ pub struct Sink {
     pub record_started: Option<Instant>,
     /// Alguien pidió un keyframe (un destino que arranca o se reconecta).
     pub keyframe: Arc<AtomicBool>,
+    /// Los destinos del lienzo vertical, si hay alguno emitiendo.
+    pub vertical: Option<VerticalSink>,
 }
 
 impl Sink {
     fn active(&self) -> bool {
+        self.main_active() || self.vertical.is_some()
+    }
+
+    /// Algo usa el lienzo principal (emisión o grabación).
+    fn main_active(&self) -> bool {
         self.broadcaster.is_some() || self.recorder.is_some()
+    }
+
+    /// El audio va a los dos lienzos.
+    fn push_audio(&mut self, pkt: &MediaPacket) {
+        self.push(pkt);
+        self.push_vertical(pkt);
+    }
+
+    fn push_vertical(&mut self, pkt: &MediaPacket) {
+        if let Some(v) = &mut self.vertical {
+            v.headers.update(pkt);
+            v.broadcaster.push(pkt);
+        }
     }
 
     fn push(&mut self, pkt: &MediaPacket) {
@@ -128,7 +164,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(scene: Scene, video: VideoSettings, output: OutputSettings, audio: AudioSettings) -> Self {
+    pub fn start(scene: Scene, video: VideoSettings, vertical: VerticalSettings, output: OutputSettings, audio: AudioSettings) -> Self {
         let shared = Arc::new(Shared {
             stats: Mutex::new(Stats::default()),
             preview: Mutex::new(Preview::default()),
@@ -141,7 +177,7 @@ impl Engine {
         let audio_control = audio::start(shared.clone(), media.clone(), audio, output.audio_bitrate_kbps);
         let video_shared = shared.clone();
         platform::process::spawn_detached("superstream-video", move || {
-            video::run(rx, video_shared, media, scene, video, output);
+            video::run(rx, video_shared, media, scene, video, vertical, output);
         });
         Self { tx, shared, audio: audio_control }
     }
@@ -160,16 +196,16 @@ impl Engine {
         stats
     }
 
-    /// Nuevo frame de preview si lo hay desde `seen`.
-    pub fn preview_since(&self, seen: u64) -> Option<(u64, u32, u32, Vec<u8>)> {
+    /// Nuevo frame de preview si lo hay desde `seen`: (seq, principal, vertical).
+    pub fn preview_since(&self, seen: u64) -> Option<(u64, PreviewImage, Option<PreviewImage>)> {
         if self.shared.preview_seq.load(Ordering::Acquire) == seen {
             return None;
         }
         let preview = self.shared.preview.lock();
-        if preview.seq == seen || preview.bgra.is_empty() {
+        if preview.seq == seen || preview.main.bgra.is_empty() {
             return None;
         }
-        Some((preview.seq, preview.width, preview.height, preview.bgra.clone()))
+        Some((preview.seq, preview.main.clone(), preview.vertical.clone()))
     }
 
     pub fn shutdown(&self) {
